@@ -77,6 +77,19 @@ const setStr = (src, re, target) => {
   return src.slice(0, m.index) + m[0].replace(m[1], target) + src.slice(m.index + m[0].length);
 };
 
+/**
+ * Insert `text(indent)` on the line after the single line matched by `re` (which
+ * needs the g flag; group 1, if any, is the indentation). Throws unless exactly
+ * one line matches, so an ambiguous anchor fails loudly instead of guessing.
+ */
+const insertAfter = (src, re, what, text) => {
+  const found = [...src.matchAll(re)];
+  if (found.length !== 1) throw new Error(`${what} anchor: expected 1 match, found ${found.length}`);
+  const [m] = found;
+  const end = m.index + m[0].length;
+  return `${src.slice(0, end)}\n${text(m[1] ?? '')}${src.slice(end)}`;
+};
+
 // 1. tauri.conf.json ------------------------------------------------------
 edit('src-tauri/tauri.conf.json', (s) => {
   let o = s;
@@ -106,51 +119,49 @@ edit('src/app/reader/components/FoliateViewer.tsx', (s) => {
 
   const importLine = "import { maybeTranscodeArithmeticJpeg } from '@/services/acj';";
   if (!o.includes(importLine)) {
-    const anchor = "import { transformContent } from '@/services/transformService';";
-    if (!o.includes(anchor)) throw new Error('import anchor (transformService) not found');
-    o = o.replace(anchor, `${anchor}\n${importLine}`);
+    // Keyed on the module path only: upstream changes which names it imports.
+    o = insertAfter(o, /^.*from '@\/services\/transformService';$/gm, 'import (transformService)', () => importLine);
   }
 
   if (!o.includes('maybeTranscodeArithmeticJpeg(')) {
-    const anchor = [
-      "      book.transformTarget?.addEventListener('load', handleTransformLoad);",
-      "      book.transformTarget?.addEventListener('data', handleTransformData);",
-      '      removeTransformListenersRef.current = () => {',
-      "        book.transformTarget?.removeEventListener('load', handleTransformLoad);",
-      "        book.transformTarget?.removeEventListener('data', handleTransformData);",
-      '      };',
-    ].join('\n');
-    if (!o.includes(anchor)) throw new Error('listener anchor (transformTarget listener wiring) not found');
-    const block = [
-      "      book.transformTarget?.addEventListener('load', handleTransformLoad);",
-      "      book.transformTarget?.addEventListener('data', handleTransformData);",
-      '      // Arithmetic-coded JPEGs (SOF9/10) are valid JPEG but no webview',
-      '      // decodes them. Losslessly transcode to baseline Huffman here, before',
-      '      // foliate turns the bytes into a blob: URL. Runs after',
-      '      // handleTransformData, which passes image resources through untouched.',
-      "      const handleAcjTransformData = (event: Event) => {",
-      '        const { detail } = event as CustomEvent<{ data: unknown; type: string; name?: string }>;',
-      "        if (detail.type !== 'image/jpeg') return;",
-      '        const original = detail.data;',
-      '        detail.data = Promise.resolve(original)',
-      '          .then((data) =>',
-      '            maybeTranscodeArithmeticJpeg(',
-      "              data instanceof Blob ? data : new Blob([data as BlobPart], { type: 'image/jpeg' }),",
-      '            ),',
-      '          )',
-      '          .catch((e) => {',
-      "            console.error(new Error(`ACJ transform failed for ${detail.name ?? '?'}`, { cause: e }));",
-      '            return original;',
-      '          });',
-      '      };',
-      "      book.transformTarget?.addEventListener('data', handleAcjTransformData);",
-      '      removeTransformListenersRef.current = () => {',
-      "        book.transformTarget?.removeEventListener('load', handleTransformLoad);",
-      "        book.transformTarget?.removeEventListener('data', handleTransformData);",
-      "        book.transformTarget?.removeEventListener('data', handleAcjTransformData);",
-      '      };',
-    ].join('\n');
-    o = o.replace(anchor, block);
+    // Two independent one-line anchors (add + remove), so whatever upstream puts
+    // between them, or names the cleanup function, doesn't matter.
+    o = insertAfter(
+      o,
+      /^( *)book\.transformTarget\?\.addEventListener\('data', handleTransformData\);$/gm,
+      "listener (addEventListener 'data')",
+      (indent) =>
+        [
+          '// Arithmetic-coded JPEGs (SOF9/10) are valid JPEG but no webview',
+          '// decodes them. Losslessly transcode to baseline Huffman here, before',
+          '// foliate turns the bytes into a blob: URL. Runs after',
+          '// handleTransformData, which passes image resources through untouched.',
+          'const handleAcjTransformData = (event: Event) => {',
+          '  const { detail } = event as CustomEvent<{ data: unknown; type: string; name?: string }>;',
+          "  if (detail.type !== 'image/jpeg') return;",
+          '  const original = detail.data;',
+          '  detail.data = Promise.resolve(original)',
+          '    .then((data) =>',
+          '      maybeTranscodeArithmeticJpeg(',
+          "        data instanceof Blob ? data : new Blob([data as BlobPart], { type: 'image/jpeg' }),",
+          '      ),',
+          '    )',
+          '    .catch((e) => {',
+          "      console.error(new Error(`ACJ transform failed for ${detail.name ?? '?'}`, { cause: e }));",
+          '      return original;',
+          '    });',
+          '};',
+          "book.transformTarget?.addEventListener('data', handleAcjTransformData);",
+        ]
+          .map((line) => indent + line)
+          .join('\n'),
+    );
+    o = insertAfter(
+      o,
+      /^( *)book\.transformTarget\?\.removeEventListener\('data', handleTransformData\);$/gm,
+      "listener cleanup (removeEventListener 'data')",
+      (indent) => `${indent}book.transformTarget?.removeEventListener('data', handleAcjTransformData);`,
+    );
   }
   return o;
 });
@@ -227,7 +238,12 @@ const expect = [
   ['src/services/constants.ts', [cfg.releasesPageUrl, base, forkEndpoint, cfg.updater.pubkey]],
   [
     'src/app/reader/components/FoliateViewer.tsx',
-    ["from '@/services/acj'", 'maybeTranscodeArithmeticJpeg('],
+    [
+      "from '@/services/acj'",
+      'maybeTranscodeArithmeticJpeg(',
+      "addEventListener('data', handleAcjTransformData)",
+      "removeEventListener('data', handleAcjTransformData)",
+    ],
   ],
   ['.env.tauri', [`DBUS_ID=${cfg.dbusId}`]],
   ['extensions/windows-thumbnail/src/com_provider.rs', [forkClsidRust]],
