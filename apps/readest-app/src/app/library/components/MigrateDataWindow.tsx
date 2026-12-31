@@ -11,7 +11,7 @@ import { relaunch } from '@tauri-apps/plugin-process';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useSettingsStore } from '@/store/settingsStore';
-import { revealItemInDir } from '@tauri-apps/plugin-opener';
+import { invoke } from '@tauri-apps/api/core';
 import { DATA_SUBDIR } from '@/services/constants';
 import { FileItem } from '@/types/system';
 import { getDirPath } from '@/utils/path';
@@ -269,7 +269,7 @@ export const MigrateDataWindow = () => {
 
   const handleRevealDir = (dataDir: string) => {
     if (dataDir && appService?.isDesktopApp) {
-      revealItemInDir(dataDir);
+      invoke('reveal_item_in_dir', { path: dataDir });
     }
   };
 
@@ -306,7 +306,12 @@ export const MigrateDataWindow = () => {
               onClick={() => handleRevealDir(currentDataDir)}
             >
               <RiFolderOpenLine className='text-base-content/70 h-4 w-4 shrink-0' />
-              <span className='text-base-content/80 break-all text-start font-mono text-sm'>
+              {/* A path reads left to right in an RTL UI too; aligned with the
+                  heading there. */}
+              <span
+                className='text-base-content/80 break-all text-start font-mono text-sm rtl:text-right'
+                dir={currentDataDir ? 'ltr' : undefined}
+              >
                 {currentDataDir || _('Loading...')}
               </span>
             </button>
@@ -335,7 +340,10 @@ export const MigrateDataWindow = () => {
                 onClick={() => handleRevealDir(newDataDir)}
               >
                 <RiFolderOpenLine className='text-primary h-4 w-4 shrink-0' />
-                <span className='text-primary break-all text-start font-mono text-sm'>
+                <span
+                  className='text-primary break-all text-start font-mono text-sm rtl:text-right'
+                  dir='ltr'
+                >
                   {newDataDir}
                 </span>
               </button>
@@ -351,7 +359,7 @@ export const MigrateDataWindow = () => {
               >
                 <div
                   className={clsx(
-                    'folder-menu dropdown-content no-triangle left-0',
+                    'folder-menu dropdown-content no-triangle start-0',
                     'border-base-300 bg-base-200! z-20 mt-1 max-w-[90vw] shadow-2xl',
                   )}
                 >

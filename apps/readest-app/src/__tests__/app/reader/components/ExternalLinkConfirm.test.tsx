@@ -1,11 +1,12 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import ExternalLinkConfirm from '@/app/reader/components/ExternalLinkConfirm';
 import { FoliateView } from '@/types/view';
 
-const openExternalUrl = vi.fn();
+const openReadingLink = vi.fn();
 vi.mock('@/utils/open', () => ({
-  openExternalUrl: (url: string) => openExternalUrl(url),
+  openReadingLink: (url: string) => openReadingLink(url),
 }));
 
 vi.mock('@/context/EnvContext', () => ({
@@ -29,7 +30,7 @@ describe('ExternalLinkConfirm', () => {
 
   beforeEach(() => {
     view = new EventTarget() as unknown as FoliateView;
-    openExternalUrl.mockClear();
+    openReadingLink.mockClear();
   });
 
   afterEach(cleanup);
@@ -39,7 +40,7 @@ describe('ExternalLinkConfirm', () => {
     const event = clickExternalLink(view, 'https://example.com/page');
 
     expect(event.defaultPrevented).toBe(true);
-    expect(openExternalUrl).not.toHaveBeenCalled();
+    expect(openReadingLink).not.toHaveBeenCalled();
     expect(screen.getByText('https://example.com/page')).toBeTruthy();
   });
 
@@ -49,7 +50,7 @@ describe('ExternalLinkConfirm', () => {
 
     fireEvent.click(screen.getByText('Open'));
 
-    expect(openExternalUrl).toHaveBeenCalledWith('https://example.com/page');
+    expect(openReadingLink).toHaveBeenCalledWith('https://example.com/page');
     expect(screen.queryByText('https://example.com/page')).toBeNull();
   });
 
@@ -59,7 +60,7 @@ describe('ExternalLinkConfirm', () => {
 
     fireEvent.click(screen.getByText('Cancel'));
 
-    expect(openExternalUrl).not.toHaveBeenCalled();
+    expect(openReadingLink).not.toHaveBeenCalled();
     expect(screen.queryByText('https://example.com/page')).toBeNull();
   });
 });

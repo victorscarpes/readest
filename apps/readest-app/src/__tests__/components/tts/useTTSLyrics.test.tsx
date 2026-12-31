@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 
@@ -113,6 +114,29 @@ describe('useTTSLyrics', () => {
     await waitFor(() => expect(result.current.lines).toEqual(['Next chapter.']));
   });
 
+  test('reloads the sheet when playback moves to the next chunk of the same section', async () => {
+    // A section too big to lay out whole is read chunk by chunk, each its own
+    // sheet: the section index stays put while the lines (here as many) change.
+    const onGetLyrics = vi
+      .fn()
+      .mockResolvedValueOnce({ sectionIndex: 3, sheet: 1, lines })
+      .mockResolvedValueOnce({ sectionIndex: 3, sheet: 2, lines: ['Four.', 'Five.', 'Six.'] });
+    const { result } = renderHook(() =>
+      useTTSLyrics({ bookKey: 'b', enabled: true, onGetLyrics, onGetActiveIndex: () => 0 }),
+    );
+    await waitFor(() => expect(result.current.lines).toEqual(lines));
+
+    await act(async () => {
+      await eventDispatcher.dispatch('tts-position', { bookKey: 'b', sectionIndex: 3, sheet: 1 });
+    });
+    expect(onGetLyrics).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await eventDispatcher.dispatch('tts-position', { bookKey: 'b', sectionIndex: 3, sheet: 2 });
+    });
+    await waitFor(() => expect(result.current.lines).toEqual(['Four.', 'Five.', 'Six.']));
+  });
+
   test('runs a chapter change that arrived while a fetch was still out', async () => {
     let releaseFirst: ((value: TTSLyricsResult) => void) | null = null;
     const onGetLyrics = vi
@@ -182,5 +206,45 @@ describe('useTTSLyrics', () => {
       await vi.advanceTimersByTimeAsync(600);
     });
     expect(result.current.activeIndex).toBe(2);
+  });
+
+  test('reads who speaks again when that may have changed, and keeps the lines', async () => {
+    const said = (name: string) => ({
+      speaker: { id: name, name, aliases: [], voices: {} },
+      paragraph: 'p',
+      quotes: [0],
+    });
+    const shownIn = (speakers = [] as ReturnType<typeof said>[][]) =>
+      speakers.map((speech) => speech.map(({ speaker }) => speaker.name).join());
+    const onGetLyrics = vi
+      .fn()
+      .mockImplementationOnce(async () => ({
+        sectionIndex: 3,
+        lines: [...lines],
+        speakers: [[], [said('Tom')], []],
+      }))
+      .mockImplementation(async () => ({
+        sectionIndex: 3,
+        lines: [...lines],
+        speakers: [[], [said('Anna')], []],
+      }));
+    const { result, rerender } = renderHook(
+      ({ speakersKey }) =>
+        useTTSLyrics({
+          bookKey: 'b',
+          enabled: true,
+          speakersKey,
+          onGetLyrics,
+          onGetActiveIndex: () => 1,
+        }),
+      { initialProps: { speakersKey: 'one' } },
+    );
+    const names = () => shownIn(result.current.speakers as ReturnType<typeof said>[][]);
+    await waitFor(() => expect(names()).toEqual(['', 'Tom', '']));
+    const shown = result.current.lines;
+    rerender({ speakersKey: 'two' });
+    await waitFor(() => expect(names()).toEqual(['', 'Anna', '']));
+    // The view measures the whole sheet, and drops a drag, when they change.
+    expect(result.current.lines).toBe(shown);
   });
 });

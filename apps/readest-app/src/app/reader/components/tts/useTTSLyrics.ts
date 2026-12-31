@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Speech } from '@/services/tts/roleVoices';
 import { eventDispatcher } from '@/utils/event';
 
-export type TTSLyrics = { sectionIndex: number; lines: string[] };
+// `sheet` names the document the lines come from: a section read in chunks
+// has one sheet per chunk, under the same section index.
+// `speakers` has whom to name above each line, if anyone.
+export type TTSLyrics = {
+  sectionIndex: number;
+  sheet?: number;
+  lines: string[];
+  speakers?: Speech[][];
+};
 
 // The spoken line moves on sentence boundaries and 'tts-position' delivers
 // those, so this poll is only a backstop for a position event missed while the
@@ -22,6 +31,8 @@ type UseTTSLyricsOptions = {
   bookKey: string;
   // False for engines with no sentence alignment: nothing is fetched or polled.
   enabled: boolean;
+  // Changes when who speaks may have: the sheet asks again.
+  speakersKey?: string;
   onGetLyrics: () => Promise<TTSLyrics | null>;
   onGetActiveIndex: () => number;
 };
@@ -33,6 +44,7 @@ type UseTTSLyricsOptions = {
 export const useTTSLyrics = ({
   bookKey,
   enabled,
+  speakersKey,
   onGetLyrics,
   onGetActiveIndex,
 }: UseTTSLyricsOptions) => {
@@ -59,12 +71,15 @@ export const useTTSLyrics = ({
           const usable = !!next && next.lines.length > 0 && next.lines.length <= LYRIC_MAX_LINES;
           setUnavailable(!usable);
           setLyrics((prev) =>
-            // Identity matters: a new array re-measures the whole list.
+            // Identity matters: new lines re-measure the whole list and drop a drag.
             prev &&
             next &&
             prev.sectionIndex === next.sectionIndex &&
+            prev.sheet === next.sheet &&
             prev.lines.length === next.lines.length
-              ? prev
+              ? JSON.stringify(prev.speakers) === JSON.stringify(next.speakers)
+                ? prev
+                : { ...prev, speakers: next.speakers }
               : usable
                 ? next
                 : null,
@@ -88,7 +103,7 @@ export const useTTSLyrics = ({
   useEffect(() => {
     if (!enabled) return;
     void loadLyrics();
-  }, [enabled, loadLyrics]);
+  }, [enabled, loadLyrics, speakersKey]);
 
   const refreshState = useCallback(() => {
     const next = onGetActiveIndex();
@@ -96,16 +111,20 @@ export const useTTSLyrics = ({
   }, [onGetActiveIndex]);
 
   const sectionIndex = lyrics?.sectionIndex;
+  const sheet = lyrics?.sheet;
   useEffect(() => {
     if (!enabled) return;
     refreshState();
     const handler = (event: CustomEvent) => {
-      const detail = event.detail as { bookKey?: string; sectionIndex?: number };
+      const detail = event.detail as { bookKey?: string; sectionIndex?: number; sheet?: number };
       if (detail.bookKey !== bookKey) return;
       refreshState();
-      // A chapter change is the only thing that replaces the sheet, and the
-      // position event is the first place it shows up.
-      if (detail.sectionIndex !== undefined && detail.sectionIndex !== sectionIndex) {
+      // A chapter (or chunk) change is the only thing that replaces the sheet,
+      // and the position event is the first place it shows up.
+      if (
+        (detail.sectionIndex !== undefined && detail.sectionIndex !== sectionIndex) ||
+        (detail.sheet !== undefined && detail.sheet !== sheet)
+      ) {
         void loadLyrics();
       }
     };
@@ -115,7 +134,13 @@ export const useTTSLyrics = ({
       eventDispatcher.off('tts-position', handler);
       clearInterval(interval);
     };
-  }, [bookKey, enabled, refreshState, loadLyrics, sectionIndex]);
+  }, [bookKey, enabled, refreshState, loadLyrics, sectionIndex, sheet]);
 
-  return { lines: lyrics?.lines ?? NO_LINES, unavailable, activeIndex };
+  return {
+    lines: lyrics?.lines ?? NO_LINES,
+    speakers: lyrics?.speakers,
+    sectionIndex,
+    unavailable,
+    activeIndex,
+  };
 };

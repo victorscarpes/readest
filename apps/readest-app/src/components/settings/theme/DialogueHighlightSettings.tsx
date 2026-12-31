@@ -1,7 +1,9 @@
 import React from 'react';
 import clsx from 'clsx';
 import { useTranslation } from '@/hooks/useTranslation';
-import { BoxedList, SettingsRow, SettingsSwitchRow } from '../primitives';
+import { ViewSettings } from '@/types/book';
+import { getRadioTabIndex, handleRadioGroupKeyDown } from '@/utils/radioGroup';
+import { BoxedList, SettingsRow, SettingsSelect, SettingsSwitchRow } from '../primitives';
 import ColorInput from './ColorInput';
 
 interface DialogueHighlightSettingsProps {
@@ -11,6 +13,8 @@ interface DialogueHighlightSettingsProps {
   customTextColor: boolean;
   textColor: string;
   italic: boolean;
+  weight: ViewSettings['dialogueHighlightWeight'];
+  onWeightChange: (weight: ViewSettings['dialogueHighlightWeight']) => void;
   onToggle: (enabled: boolean) => void;
   onCustomBackgroundToggle: (enabled: boolean) => void;
   onBackgroundColorChange: (color: string) => void;
@@ -27,6 +31,8 @@ const DialogueHighlightSettings: React.FC<DialogueHighlightSettingsProps> = ({
   customTextColor,
   textColor,
   italic,
+  weight,
+  onWeightChange,
   onToggle,
   onCustomBackgroundToggle,
   onBackgroundColorChange,
@@ -58,6 +64,7 @@ const DialogueHighlightSettings: React.FC<DialogueHighlightSettingsProps> = ({
           <div
             role='radiogroup'
             aria-label={_('Background Style')}
+            onKeyDownCapture={handleRadioGroupKeyDown}
             className='bg-base-200 eink-bordered inline-flex shrink-0 items-center rounded-full p-0.5'
           >
             {(
@@ -73,6 +80,7 @@ const DialogueHighlightSettings: React.FC<DialogueHighlightSettingsProps> = ({
                   type='button'
                   role='radio'
                   aria-checked={active}
+                  tabIndex={getRadioTabIndex(active)}
                   onClick={() => onCustomBackgroundToggle(value)}
                   className={clsx(
                     'flex h-9 items-center justify-center rounded-full px-3 text-[0.85em] font-medium transition-colors',
@@ -123,6 +131,20 @@ const DialogueHighlightSettings: React.FC<DialogueHighlightSettingsProps> = ({
           />
         </SettingsRow>
       )}
+      <SettingsRow label={_('Weight')}>
+        <SettingsSelect
+          ariaLabel={_('Weight')}
+          value={weight}
+          onChange={(e) =>
+            onWeightChange(e.target.value as ViewSettings['dialogueHighlightWeight'])
+          }
+          options={[
+            { value: 'normal', label: _('Normal') },
+            { value: 'slightly-heavier', label: _('Slightly heavier') },
+            { value: 'bold', label: _('Bold') },
+          ]}
+        />
+      </SettingsRow>
       <SettingsSwitchRow
         label={_('Italic Text')}
         description={_('Mark italic text like dialogue')}

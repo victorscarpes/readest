@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import type { Book } from '@/types/book';
 import {
@@ -7,7 +8,7 @@ import {
   bookshelfName,
 } from '@/services/bookshelves/definitions';
 import { evaluateBookshelves, matchBookshelfFilter } from '@/services/bookshelves/evaluate';
-import { discoverBookshelfFields } from '@/services/bookshelves/fields';
+import { BOOKSHELF_FIELDS, discoverBookshelfFields } from '@/services/bookshelves/fields';
 
 const book = (hash: string, tags: string[] = []): Book => ({
   hash,
@@ -473,6 +474,20 @@ describe('bookshelf evaluation', () => {
   });
 });
 
+describe('an imported M4B audiobook (#9153)', () => {
+  const read = (id: string, m4b: Book) => BOOKSHELF_FIELDS.find((f) => f.id === id)!.read(m4b);
+
+  it('is an audiobook stored on the device', () => {
+    // Read in place: only filePath says the file is here.
+    const m4b: Book = { ...book('m4b'), format: 'M4B', filePath: '/audio/Songbook.m4b' };
+
+    expect(read('audio', m4b)).toBe(true);
+    expect(read('mediaType', m4b)).toBe('audiobook');
+    expect(read('availability', m4b)).toBe('local');
+    expect(read('downloadStatus', m4b)).toBe('localOnly');
+  });
+});
+
 describe('field operators', () => {
   const sample: Book = {
     ...book('Test'),
@@ -502,6 +517,8 @@ describe('field operators', () => {
     ['progress', 'number', 'gte', 25, true],
     ['progress', 'number', 'lt', 25, false],
     ['progress', 'number', 'lte', 25, true],
+    ['pages', 'number', 'gte', 100, true],
+    ['pages', 'number', 'gt', 100, false],
     ['created', 'date', 'equals', '2025-06-15', true],
     ['created', 'date', 'gt', '2025-06-14', true],
     ['created', 'date', 'lte', '2025-06-15', true],
@@ -518,6 +535,17 @@ describe('field operators', () => {
         children: [{ type: 'rule', field, kind, operator, value }],
       }),
     ).toBe(expected);
+  });
+  it('filters an unopened book by the page count recorded at import (#6662)', () => {
+    const pages = (b: Book) =>
+      matchBookshelfFilter(b, {
+        type: 'group',
+        match: 'all',
+        children: [{ type: 'rule', field: 'pages', kind: 'number', operator: 'gt', value: 100 }],
+      });
+    expect(pages({ ...book('Long'), pageCount: 340 })).toBe(true);
+    expect(pages({ ...book('Short'), pageCount: 40 })).toBe(false);
+    expect(pages(book('Unknown'))).toBe(false);
   });
   // A book without the field satisfies a negated condition: "Tags does not
   // contain kids" must keep untagged books rather than hide them.

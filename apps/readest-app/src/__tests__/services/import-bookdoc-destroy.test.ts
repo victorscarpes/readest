@@ -1,3 +1,5 @@
+// @vitest-environment node
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Book } from '@/types/book';
 
@@ -166,16 +168,19 @@ describe('importBook BookDoc lifecycle', () => {
     expect(mockDestroy).toHaveBeenCalledOnce();
   });
 
-  it('reuses the opened cache file when persisting an Android content URI', async () => {
+  it('copies an Android content URI before releasing its temporary file', async () => {
     const bookDoc = setupMockBookDoc();
     mockTryNativeParsePdf.mockResolvedValue({
       partialMd5: 'native-pdf-hash',
       bookDoc,
     });
     service.osPlatform = 'android';
+    const pdf = readFileSync(new URL('../fixtures/data/sample-alice.pdf', import.meta.url));
     const openedFile = Object.assign(
-      new File(['pdf content'], 'test.pdf', { type: 'application/pdf' }),
+      new File([pdf], 'sample-alice.pdf', { type: 'application/pdf' }),
       {
+        close: vi.fn(),
+        discardTemporaryCopy: vi.fn().mockResolvedValue(undefined),
         getNativeLocation: () => ({
           path: '/data/user/0/com.bilingify.readest/cache/import-test.pdf',
         }),
@@ -192,6 +197,28 @@ describe('importBook BookDoc lifecycle', () => {
       ),
     ).toBe(true);
     expect(fs.copyFile).not.toHaveBeenCalled();
+    expect(openedFile.discardTemporaryCopy).toHaveBeenCalledOnce();
+    expect(openedFile.close).toHaveBeenCalledBefore(openedFile.discardTemporaryCopy);
+  });
+
+  it('releases the Android preview copy and reopens the original URI for reading', async () => {
+    service.osPlatform = 'android';
+    mockTryNativeParsePdf.mockResolvedValue({ partialMd5: 'alice', bookDoc: setupMockBookDoc() });
+    const uri = 'content://com.example.documents/document/42';
+    const pdf = readFileSync(new URL('../fixtures/data/sample-alice.pdf', import.meta.url));
+    const preview = Object.assign(new File([pdf], 'Alice.pdf'), {
+      close: vi.fn(),
+      discardTemporaryCopy: vi.fn().mockResolvedValue(undefined),
+    });
+    const reader = new File([pdf], 'Alice.pdf');
+    const fs = service.getFs();
+    fs.openFile.mockResolvedValueOnce(preview).mockResolvedValueOnce(reader);
+
+    const book = await service.importBook(uri, [], { transient: true });
+    expect(preview.close).toHaveBeenCalledBefore(preview.discardTemporaryCopy);
+    expect(preview.discardTemporaryCopy).toHaveBeenCalledOnce();
+    expect((await service.loadBookContent(book!)).file).toBe(reader);
+    expect(fs.openFile).toHaveBeenLastCalledWith(uri, 'None', undefined, undefined);
   });
 
   it('destroys the loaded BookDoc when the import fails after opening', async () => {
@@ -240,5 +267,24 @@ describe('importBook BookDoc lifecycle', () => {
 
     expect(refreshed).toBe(true);
     expect(bookDoc.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('fills in the page count of a book imported before it was recorded (#6662)', async () => {
+    const bookDoc = setupMockBookDoc();
+    Object.assign(bookDoc, { sections: [{ size: 1 }, { size: 1 }, { size: 1 }] });
+    const fs = service.getFs();
+    fs.exists.mockResolvedValue(true);
+    fs.openFile.mockResolvedValue(new File(['pdf content'], 'test.pdf'));
+    const book: Book = {
+      hash: 'hash-abc',
+      format: 'PDF',
+      title: 'Test Book',
+      author: 'Test Author',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    expect(await refreshBookMetadata(service.getFs() as never, book)).toBe(true);
+    expect(book.pageCount).toBe(3);
   });
 });

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, vi } from 'vitest';
 import { DEFAULT_ANNOTATION_TOOLBAR_ITEMS } from '@/utils/annotationToolbar';
 
@@ -146,6 +147,7 @@ describe('services/constants', () => {
       expect(SUPPORTED_BOOK_EXTS).toContain('html');
       expect(SUPPORTED_BOOK_EXTS).toContain('mhtml');
       expect(SUPPORTED_BOOK_EXTS).toContain('mht');
+      expect(SUPPORTED_BOOK_EXTS).toContain('rbooks');
     });
 
     it('BOOK_ACCEPT_FORMATS is a comma-separated string of dotted extensions', () => {
@@ -259,6 +261,7 @@ describe('services/constants', () => {
         opds_catalog: true,
         abs_server: true,
         custom_translator: true,
+        custom_tts: true,
         settings: true,
       });
     });
@@ -425,6 +428,10 @@ describe('services/constants', () => {
     it('has a valid font weight', () => {
       expect(DEFAULT_BOOK_FONT.fontWeight).toBeGreaterThanOrEqual(100);
       expect(DEFAULT_BOOK_FONT.fontWeight).toBeLessThanOrEqual(900);
+    });
+
+    it('does not thicken the text by default', () => {
+      expect(DEFAULT_BOOK_FONT.textThickness).toBe(0);
     });
   });
 
@@ -720,6 +727,10 @@ describe('services/constants', () => {
       expect(typeof DEFAULT_ANNOTATOR_CONFIG.copyToNotebook).toBe('boolean');
       expect(DEFAULT_ANNOTATOR_CONFIG.noteExportConfig).toBeDefined();
       expect(DEFAULT_ANNOTATOR_CONFIG.noteExportConfig).toBe(DEFAULT_NOTE_EXPORT_CONFIG);
+    });
+
+    it('annotationToolbarMoreItems starts empty, so the toolbar has no More button', () => {
+      expect(DEFAULT_ANNOTATOR_CONFIG.annotationToolbarMoreItems).toEqual([]);
     });
 
     it('annotationToolbarItems defaults to the eight non-share tools', () => {

@@ -5,24 +5,38 @@
 // One slot only — synthesis is inherently serial (the Edge client is shared
 // with live playback), so items run one after another in priority order.
 //
-// Processing is bound to the live TTS session: items are only started for a
-// book whose controller is attached (the reader holds one per open book).
+// Processing needs a controller from the reader or the library audio dialog.
 // Items for unattached books stay pending and resume the next time the book
-// is opened — which is also what makes the persisted queue survive restarts.
+// is opened, or when the library reopens it (resumeLibraryDownloads), which
+// is also what makes the persisted queue survive restarts.
 
 import type { TTSDownloadItem } from '@/store/ttsDownloadStore';
 import { useTTSDownloadStore } from '@/store/ttsDownloadStore';
 import type { DownloadChapter } from './downloadChapters';
+import { SpeechSynthesisFatalError } from './providers/types';
 import type { TTSController } from './TTSController';
 import type { SectionDownloadProgress } from './TTSDownloader';
 
 const QUEUE_KEY = 'readest_tts_download_queue';
 const QUEUE_SCHEMA_VERSION = 1;
+// A failed run (offline, server hiccup) runs again on its own, after 10, 20
+// and 30 s; each run only synthesizes what is still missing.
+const MAX_RETRIES = 3;
+const RETRY_DELAY_MS = 10_000;
 
 interface PersistedQueueData {
   schemaVersion?: number;
   items: Record<string, TTSDownloadItem>;
 }
+
+export interface LibraryBook {
+  controller: TTSController;
+  speaker: Awaited<ReturnType<TTSController['initDownloads']>>;
+  close: () => Promise<void>;
+}
+
+// Opens a book for the library to download, or null when it can't now.
+type LibraryOpener = (bookHash: string) => (() => Promise<LibraryBook>) | null;
 
 interface ActiveDownload {
   id: string;
@@ -39,8 +53,24 @@ interface ActiveDownload {
 
 export class TTSDownloadManager {
   #controllers = new Map<string, () => TTSController | null>();
+  #libraryBooks = new Map<
+    string,
+    { ready: Promise<LibraryBook>; users: number; book?: LibraryBook; chapters: Set<string> }
+  >();
+  #closingBooks = new Map<string, Promise<void>>();
+  #purges = new Map<string, Promise<void>>();
   #activeDownloads = new Map<string, ActiveDownload>();
   #unsettledDownloads = new Map<string, Set<ActiveDownload>>();
+  // Bumped by restartBook: a run that started reading statuses under an
+  // older voice starts over instead of acting on them.
+  #voiceGenerations = new Map<string, number>();
+  // Items waiting out their retry delay.
+  #retryWaits = new Map<string, ReturnType<typeof setTimeout>>();
+  // Items that ran out of retries while the app was in the background, where
+  // the OS can cut connections off. They run again when it comes back.
+  #hiddenWaits = new Set<string>();
+  #libraryOpener: LibraryOpener | null = null;
+  #unopenable = new Set<string>();
   #isProcessing = false;
   #loaded = false;
 
@@ -56,14 +86,128 @@ export class TTSDownloadManager {
     this.#controllers.delete(bookHash);
   }
 
-  queueChapter(bookHash: string, chapter: DownloadChapter, priority: number = 10): void {
+  // Nothing else opens a book whose chapters are still queued after a
+  // relaunch, or after its reader closed: the library opens them one at a
+  // time and closes each when its chapters are done.
+  resumeLibraryDownloads(opener: LibraryOpener | null): void {
+    this.#libraryOpener = opener;
+    this.#unopenable.clear();
     this.#ensureLoaded();
-    if (!this.#enqueueChapter(bookHash, chapter, priority)) return;
+    void this.processQueue();
+  }
+
+  #openNextLibraryBook(): void {
+    const opener = this.#libraryOpener;
+    if (!opener || this.#libraryBooks.size) return;
+    const item = Object.values(useTTSDownloadStore.getState().items)
+      .filter(
+        (item) =>
+          item.status === 'pending' &&
+          !this.#purges.has(item.bookHash) &&
+          !this.#controllers.has(item.bookHash) &&
+          !this.#unopenable.has(item.bookHash),
+      )
+      .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt)[0];
+    if (!item) return;
+    const { bookHash } = item;
+    const open = opener(bookHash);
+    if (!open) {
+      this.#unopenable.add(bookHash);
+      this.#openNextLibraryBook();
+      return;
+    }
+    this.openLibraryBook(bookHash, open).then(
+      ({ release }) => release(),
+      (error: unknown) => {
+        const store = useTTSDownloadStore.getState();
+        for (const row of store.itemsForBook(bookHash)) {
+          if (row.status !== 'pending') continue;
+          this.#clearRetryWait(row.id);
+          store.setFailed(row.id, error instanceof Error ? error.message : String(error));
+        }
+        this.persist();
+        void this.processQueue();
+      },
+    );
+  }
+
+  // A library dialog can switch books or close before the last chapter
+  // finishes. Reopening it reuses the same document and audio database.
+  async openLibraryBook(bookHash: string, open: () => Promise<LibraryBook>) {
+    if (this.#purges.has(bookHash)) throw new Error('Book is being deleted');
+    let entry = this.#libraryBooks.get(bookHash);
+    if (!entry) {
+      const ready = this.#closingBooks.get(bookHash)?.then(open) ?? open();
+      entry = { ready, users: 0, chapters: new Set() };
+      this.#libraryBooks.set(bookHash, entry);
+    }
+    const release = this.retainLibraryBook(bookHash)!;
+    try {
+      entry.book = await entry.ready;
+    } catch (error) {
+      if (this.#libraryBooks.get(bookHash) === entry) this.#libraryBooks.delete(bookHash);
+      throw error;
+    }
+    if (this.#libraryBooks.get(bookHash) !== entry) throw new Error('Book is being deleted');
+    this.#ensureLoaded();
+    void this.processQueue();
+    return {
+      controller: entry.book.controller,
+      speaker: entry.book.speaker,
+      release,
+    };
+  }
+
+  // Clear all can outlive the dialog while it waits for synthesis to stop.
+  retainLibraryBook(bookHash: string) {
+    const entry = this.#libraryBooks.get(bookHash);
+    if (!entry) return;
+    entry.users++;
+    return () => {
+      entry.users--;
+      this.#closeIdleBook(bookHash);
+    };
+  }
+
+  #closeIdleBook(bookHash: string) {
+    const entry = this.#libraryBooks.get(bookHash);
+    if (!entry?.book || entry.users || this.#unsettledDownloads.has(bookHash)) return;
+    if (
+      useTTSDownloadStore
+        .getState()
+        .itemsForBook(bookHash)
+        .some((item) => item.status !== 'failed')
+    )
+      return;
+    this.#libraryBooks.delete(bookHash);
+    const closing = entry.book
+      .close()
+      .catch((error) => console.warn('Failed to close audio book', error))
+      .finally(() => {
+        this.#closingBooks.delete(bookHash);
+        void this.processQueue();
+      });
+    this.#closingBooks.set(bookHash, closing);
+  }
+
+  queueChapter(
+    bookHash: string,
+    chapter: DownloadChapter,
+    controller?: TTSController | null,
+  ): void {
+    this.#ensureLoaded();
+    if (!this.#enqueueChapter(bookHash, chapter, 10, controller)) return;
     this.persist();
     void this.processQueue();
   }
 
-  #enqueueChapter(bookHash: string, chapter: DownloadChapter, priority: number): boolean {
+  #enqueueChapter(
+    bookHash: string,
+    chapter: DownloadChapter,
+    priority: number,
+    controller?: TTSController | null,
+  ): boolean {
+    if (this.#purges.has(bookHash)) return false;
     const store = useTTSDownloadStore.getState();
     const existing = store.itemForChapter(bookHash, chapter.key);
     if (existing?.status === 'pending' || existing?.status === 'in_progress') return false;
@@ -71,16 +215,40 @@ export class TTSDownloadManager {
       // Retry: back to pending, progress starts over.
       store.removeItem(existing.id);
     }
+    // A reader can attach mid-batch. Keep the library's speaker for its
+    // chapters without taking over chapters queued from the reader.
+    const entry = this.#libraryBooks.get(bookHash);
+    if (entry?.book && entry.book.controller === controller) entry.chapters.add(chapter.key);
+    else entry?.chapters.delete(chapter.key);
     store.enqueue(chapter, bookHash, priority);
     return true;
   }
 
-  queueAll(bookHash: string, chapters: DownloadChapter[]): void {
+  // The voice changed: audio is cached per voice, so a running download of
+  // the book starts over with the new one. Cancelling the old run withdraws
+  // what it still had pending (its jobs are cancelled).
+  restartBook(bookHash: string): void {
+    this.#ensureLoaded();
+    this.#voiceGenerations.set(bookHash, (this.#voiceGenerations.get(bookHash) ?? 0) + 1);
+    const store = useTTSDownloadStore.getState();
+    for (const active of [...this.#activeDownloads.values()]) {
+      if (active.bookHash !== bookHash) continue;
+      if (active.controller === this.#libraryBooks.get(bookHash)?.book?.controller) continue;
+      active.abortController.abort();
+      this.#activeDownloads.delete(active.id);
+      void this.#cancelActive(active);
+      store.requeue(active.id);
+    }
+    this.persist();
+    void this.processQueue();
+  }
+
+  queueAll(bookHash: string, chapters: DownloadChapter[], controller?: TTSController | null): void {
     this.#ensureLoaded();
     // 'Download all' batches run ahead of individually tapped chapters.
     let queued = false;
     for (const chapter of chapters) {
-      queued = this.#enqueueChapter(bookHash, chapter, 1) || queued;
+      queued = this.#enqueueChapter(bookHash, chapter, 1, controller) || queued;
     }
     if (!queued) return;
     this.persist();
@@ -92,14 +260,38 @@ export class TTSDownloadManager {
   // the downloader unwinds at the next sentence boundary.
   cancelItem(id: string): void {
     this.#ensureLoaded();
+    const item = useTTSDownloadStore.getState().items[id];
     const active = this.#activeDownloads.get(id);
     active?.abortController.abort();
     // Removing the attempt before the row makes every late callback from that
     // attempt inert, even if the same deterministic row ID is queued again.
     this.#activeDownloads.delete(id);
     if (active) void this.#cancelActive(active);
+    this.#clearRetryWait(id);
     useTTSDownloadStore.getState().removeItem(id);
     this.persist();
+    if (item) this.#closeIdleBook(item.bookHash);
+  }
+
+  // Unlike Cancel all, a purge owns the book until the files are gone.
+  // Take over any pending open so its dialog cannot resume the queue or
+  // close the file underneath a download that is still winding down.
+  purgeBook(bookHash: string, deleteFiles: () => Promise<void>): Promise<void> {
+    const pending = this.#purges.get(bookHash);
+    if (pending) return pending;
+    const entry = this.#libraryBooks.get(bookHash);
+    this.#libraryBooks.delete(bookHash);
+    const purge = Promise.resolve()
+      .then(async () => {
+        await this.removeBook(bookHash);
+        // An unsuccessful open already cleaned up its own file.
+        const book = await entry?.ready.catch(() => undefined);
+        await book?.close();
+        await deleteFiles();
+      })
+      .finally(() => this.#purges.delete(bookHash));
+    this.#purges.set(bookHash, purge);
+    return purge;
   }
 
   // Empty a book's queue: aborts its active download and drops every row.
@@ -116,6 +308,7 @@ export class TTSDownloadManager {
       void this.#cancelActive(active);
     }
     for (const item of store.itemsForBook(bookHash)) {
+      this.#clearRetryWait(item.id);
       store.removeItem(item.id);
     }
     this.persist();
@@ -123,6 +316,9 @@ export class TTSDownloadManager {
     // synthesis signal to reach a sentence boundary. Otherwise that late
     // sentence can repopulate audio immediately after Clear all removed it.
     await Promise.all(unsettledAttempts.map((active) => active.settled));
+    this.#closeIdleBook(bookHash);
+    // The last attempt or the dialog may already have started the close.
+    await this.#closingBooks.get(bookHash);
   }
 
   private async processQueue(): Promise<void> {
@@ -139,6 +335,7 @@ export class TTSDownloadManager {
     } finally {
       this.#isProcessing = false;
     }
+    this.#openNextLibraryBook();
   }
 
   #nextPendingItem(parkedBooks: Set<string>): TTSDownloadItem | undefined {
@@ -147,15 +344,22 @@ export class TTSDownloadManager {
       .filter(
         (item) =>
           item.status === 'pending' &&
+          !this.#purges.has(item.bookHash) &&
+          !this.#retryWaits.has(item.id) &&
+          !this.#hiddenWaits.has(item.id) &&
           !parkedBooks.has(item.bookHash) &&
-          this.#controllers.has(item.bookHash),
+          (this.#controllers.has(item.bookHash) || this.#libraryBooks.get(item.bookHash)?.book),
       )
       .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt)[0];
   }
 
   async #execute(item: TTSDownloadItem): Promise<boolean> {
     const getController = this.#controllers.get(item.bookHash);
-    const controller = getController?.();
+    const entry = this.#libraryBooks.get(item.bookHash);
+    const library = entry?.book?.controller;
+    const controller = entry?.chapters.has(item.chapterKey)
+      ? library
+      : (getController?.() ?? library);
     const downloader = controller?.getTTSDownloader();
     if (!controller || !downloader) return false;
 
@@ -167,7 +371,11 @@ export class TTSDownloadManager {
     try {
       // Read section statuses fresh so restored rows and stale closures never
       // re-download a section that packed while the item sat in the queue.
+      const generation = this.#voiceGenerations.get(item.bookHash) ?? 0;
       const statuses = await controller.getSectionCacheStatuses();
+      // The voice changed meanwhile: these statuses (and this downloader)
+      // are the old voice's. The item stays pending and runs again.
+      if ((this.#voiceGenerations.get(item.bookHash) ?? 0) !== generation) return true;
       // Cancellation can land while SQLite is reading the statuses. The row
       // object is attempt identity until setInProgress replaces it; never
       // start synthesis for a row that disappeared or was requeued meanwhile.
@@ -215,7 +423,7 @@ export class TTSDownloadManager {
       const finish = (error?: string) => {
         if (!isCurrent()) return;
         this.#activeDownloads.delete(item.id);
-        if (error) store.setFailed(item.id, error);
+        if (error) this.#fail(item.id, error, true);
         else store.removeItem(item.id);
         this.persist();
       };
@@ -280,10 +488,10 @@ export class TTSDownloadManager {
         await this.#cancelActive(active);
         if (this.#activeDownloads.get(item.id) !== active) return true;
         this.#activeDownloads.delete(item.id);
-        store.setFailed(item.id, err instanceof Error ? err.message : String(err));
+        this.#failWith(item.id, err);
         this.persist();
       } else if (useTTSDownloadStore.getState().items[item.id] === current) {
-        store.setFailed(item.id, err instanceof Error ? err.message : String(err));
+        this.#failWith(item.id, err);
         this.persist();
       }
     } finally {
@@ -293,8 +501,44 @@ export class TTSDownloadManager {
         if (unsettled?.size === 0) this.#unsettledDownloads.delete(active.bookHash);
         active.resolveSettled();
       }
+      this.#closeIdleBook(item.bookHash);
     }
     return true;
+  }
+
+  #failWith(id: string, err: unknown): void {
+    // A fatal failure (quota) would only fail again.
+    const retryable = !(err instanceof SpeechSynthesisFatalError);
+    this.#fail(id, err instanceof Error ? err.message : String(err), retryable);
+  }
+
+  #fail(id: string, error: string, retryable: boolean): void {
+    const store = useTTSDownloadStore.getState();
+    const retries = store.items[id]?.retries ?? 0;
+    if (retryable && retries >= MAX_RETRIES && document.visibilityState === 'hidden') {
+      store.requeue(id);
+      this.#hiddenWaits.add(id);
+      return;
+    }
+    if (!retryable || retries >= MAX_RETRIES) {
+      store.setFailed(id, error);
+      return;
+    }
+    store.setRetrying(id);
+    const wait = setTimeout(
+      () => {
+        this.#retryWaits.delete(id);
+        void this.processQueue();
+      },
+      RETRY_DELAY_MS * (retries + 1),
+    );
+    this.#retryWaits.set(id, wait);
+  }
+
+  #clearRetryWait(id: string): void {
+    clearTimeout(this.#retryWaits.get(id));
+    this.#retryWaits.delete(id);
+    this.#hiddenWaits.delete(id);
   }
 
   #cancelActive(active: ActiveDownload): Promise<void> {
@@ -322,6 +566,13 @@ export class TTSDownloadManager {
   #ensureLoaded(): void {
     if (this.#loaded) return;
     this.#loaded = true;
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible' || !this.#hiddenWaits.size) return;
+        this.#hiddenWaits.clear();
+        void this.processQueue();
+      });
+    }
     try {
       if (typeof localStorage === 'undefined') return;
       const stored = localStorage.getItem(QUEUE_KEY);

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import {
   applyAnnotationResult,
@@ -31,6 +32,8 @@ const makeNote = (overrides: Partial<BookNote>): BookNote => ({
 
 const identityOf = (note: BookNote) => formatKoDatetime(note.createdAt);
 
+const noChapter = () => null;
+
 const emptyResult = (overrides: Partial<ExchangeBookResult> = {}): ExchangeBookResult => ({
   hash: HASH,
   bookId: 1,
@@ -51,6 +54,7 @@ describe('buildAnnotationExchangeBook', () => {
       HASH,
       [live, tombstoned, bookmark, noPointer],
       identityOf,
+      noChapter,
       Date.UTC(2026, 7, 2),
     );
 
@@ -75,12 +79,30 @@ describe('buildAnnotationExchangeBook', () => {
       HASH,
       [old, fresh, edited],
       identityOf,
+      noChapter,
       Date.UTC(2026, 7, 2),
     );
     expect(request.changes.map((c) => c.datetime)).toEqual([identityOf(fresh), identityOf(edited)]);
 
-    const capped = buildAnnotationExchangeBook(HASH, [old, fresh, edited], identityOf, 0, 1);
+    const capped = buildAnnotationExchangeBook(
+      HASH,
+      [old, fresh, edited],
+      identityOf,
+      noChapter,
+      0,
+      1,
+    );
     expect(capped.request.changes).toHaveLength(1);
+  });
+
+  it('stamps the chapter the resolver reports for each pushed annotation', () => {
+    const live = makeNote({ id: 'live' });
+    const { request } = buildAnnotationExchangeBook(HASH, [live], identityOf, () => 'Chapter 2', 0);
+    expect(request.changes).toEqual([expect.objectContaining({ chapter: 'Chapter 2' })]);
+
+    // Nothing resolved: the field stays off the wire rather than going as "".
+    const none = buildAnnotationExchangeBook(HASH, [live], identityOf, noChapter, 0);
+    expect(none.request.changes[0]!.chapter).toBeUndefined();
   });
 });
 
@@ -168,6 +190,40 @@ describe('applyAnnotationResult', () => {
       pos0: '/corrected0',
       pos1: '/corrected1',
     });
+  });
+
+  it('keeps the full text here when an edit carries the shortened copy it was sent', async () => {
+    const text = 't'.repeat(10_500);
+    const note = 'n'.repeat(5_500);
+    const local = makeNote({ text, note });
+    const key = bookOrbitKey(identityOf(local), local.xpointer0!);
+    const recolored: ExchangeEditEntry = {
+      serverId: 9,
+      version: 3,
+      key,
+      datetime: identityOf(local),
+      datetimeUpdated: '2026-08-05 09:00:00',
+      drawer: 'lighten',
+      color: 'blue',
+      text: text.slice(0, 10_000),
+      note: note.slice(0, 5_000),
+      chapter: null,
+    };
+    const apply = async (edit: ExchangeEditEntry) =>
+      (
+        await applyAnnotationResult(
+          HASH,
+          emptyResult({ toApply: { add: [], edit: [edit], delete: [] } }),
+          new Map([[key, local]]),
+          async () => null,
+          Date.UTC(2026, 7, 5),
+        )
+      ).upserts[0]!;
+
+    expect(await apply(recolored)).toMatchObject({ color: 'blue', text, note });
+    // A note rewritten on the server is taken.
+    expect(await apply({ ...recolored, note: 'rewritten' })).toMatchObject({ note: 'rewritten' });
+    expect(await apply({ ...recolored, note: null })).toMatchObject({ note: '' });
   });
 
   it('applies edits by key and acks failed for unknown keys', async () => {

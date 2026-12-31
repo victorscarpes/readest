@@ -1,13 +1,16 @@
 import { create } from 'zustand';
 import type { EnvConfigType } from '@/services/environment';
 import type { CustomTranslator, TranslationPrompt } from '@/types/translation';
+import { clearedHeaderFields } from '@/utils/customHeaders';
 import { useSettingsStore } from './settingsStore';
+import { isOnDeviceLLMSupported } from '@/services/translators/custom/onDevice';
 import { getReplicaPersistEnv } from '@/services/sync/replicaPersist';
 import { publishReplicaDelete, publishReplicaUpsert } from '@/services/sync/replicaPublish';
 import {
   CUSTOM_TRANSLATOR_KIND,
   TRANSLATION_PROMPT_KIND,
 } from '@/services/sync/adapters/customTranslator';
+import { secretsOriginOf } from '@/services/sync/secretsAddress';
 import {
   DEFAULT_PROMPT_ID,
   DEFAULT_TRANSLATION_PROMPT,
@@ -95,7 +98,14 @@ export const useCustomTranslatorStore = create<CustomTranslatorState>((set, get)
     if (!old) return;
     const translator = { ...old, ...patch, updatedAt: Date.now() };
     set((state) => ({ translators: replace(state.translators, translator) }));
-    void publishReplicaUpsert(CUSTOM_TRANSLATOR_KIND, translator, id, translator.reincarnation);
+    void publishReplicaUpsert(
+      CUSTOM_TRANSLATOR_KIND,
+      translator,
+      id,
+      translator.reincarnation,
+      clearedHeaderFields(old, translator),
+      old,
+    );
   },
 
   removeTranslator: (id) => {
@@ -133,10 +143,14 @@ export const useCustomTranslatorStore = create<CustomTranslatorState>((set, get)
   applyRemoteTranslator: (remote) => {
     const old = get().translators.find((t) => t.id === remote.id);
     // A row pushed while the publisher's CryptoSession was locked carries no
-    // apiKey; keep the local one instead of wiping it.
+    // apiKey or headers; keep the local ones instead of wiping them, unless the
+    // address is now another server's.
+    const kept =
+      old && secretsOriginOf(old.baseUrl) === secretsOriginOf(remote.baseUrl) ? old : undefined;
     const translator: CustomTranslator = {
       ...remote,
-      apiKey: remote.apiKey ?? old?.apiKey,
+      apiKey: remote.apiKey ?? kept?.apiKey,
+      customHeaders: remote.customHeaders ?? kept?.customHeaders,
       lastSeenCipher: remote.lastSeenCipher ?? old?.lastSeenCipher,
       deletedAt: undefined,
     };
@@ -207,11 +221,17 @@ export const findTranslationPrompt = (id: string): TranslationPrompt | undefined
   useCustomTranslatorStore.getState().prompts.find((p) => p.id === id) ??
   useSettingsStore.getState().settings?.translationPrompts?.find((p) => p.id === id);
 
-/** Usable OpenAI-compatible translators, e.g. for the AI context dictionary (#5544). */
+/** Usable LLM translators, e.g. for the AI context dictionary (#5544). */
 export const getLLMTranslators = (): CustomTranslator[] => {
   const { loaded, translators } = useCustomTranslatorStore.getState();
   const list = loaded
     ? translators
     : (useSettingsStore.getState().settings?.customTranslators ?? []);
-  return list.filter((t) => t.type === 'openai-compatible' && !t.deletedAt && !t.disabled);
+  return list.filter(
+    (t) =>
+      (t.type === 'openai-compatible' ||
+        (t.type === 'apple-intelligence' && isOnDeviceLLMSupported())) &&
+      !t.deletedAt &&
+      !t.disabled,
+  );
 };

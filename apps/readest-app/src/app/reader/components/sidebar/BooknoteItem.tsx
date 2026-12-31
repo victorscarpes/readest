@@ -1,10 +1,14 @@
 import clsx from 'clsx';
 import React, { useMemo, useRef } from 'react';
+import tinycolor from 'tinycolor2';
 import { MdEdit, MdDelete, MdContentCopy } from 'react-icons/md';
+import { PiBookmarkSimple, PiHighlighter, PiNotePencil, PiScribbleLoop } from 'react-icons/pi';
 
+import { getDirFromUILanguage } from '@/utils/rtl';
 import { useEnv } from '@/context/EnvContext';
 import { BookNote, HighlightColor } from '@/types/book';
 import { useSettingsStore } from '@/store/settingsStore';
+import { useBookProgress } from '@/store/readerProgressStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useNotebookStore } from '@/store/notebookStore';
 import { useBookDataStore } from '@/store/bookDataStore';
@@ -12,19 +16,29 @@ import { useTranslation } from '@/hooks/useTranslation';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { useLongPress } from '@/hooks/useLongPress';
 import { eventDispatcher } from '@/utils/event';
+import { followHtmlLink } from '@/utils/htmlLinks';
 import { isCfiInLocation } from '@/utils/cfi';
 import { buildAnnotationUrl } from '@/utils/deeplink';
 import { buildAnnotationCopyMarkdown } from '@/utils/note';
 import { writeTextToClipboard } from '@/utils/clipboard';
 import { nextBooknoteStamp } from '@/utils/booknoteStamp';
 import { DEFAULT_NOTE_EXPORT_CONFIG } from '@/services/constants';
-import { removeBookNoteOverlays } from '../../utils/annotatorUtil';
+import { getHighlightColorHex, removeBookNoteOverlays } from '../../utils/annotatorUtil';
 import { parseNoteMarkdown } from '../../utils/noteMarkdown';
 import { useSaveBooknoteNoteText } from '../../hooks/useSaveBooknoteNoteText';
 import { useInlineTextEditor } from '../../hooks/useInlineTextEditor';
 import TextButton from '@/components/TextButton';
 import TextEditor from '@/components/TextEditor';
+import InkPreview from '../handwriting/InkPreview';
 import { BooknoteTimeLabel } from './BooknoteTime';
+
+/** The icon and name that lead an item, by what it is. */
+const kindOf = (item: BookNote) => {
+  if (item.type === 'bookmark') return { label: 'Bookmark', Icon: PiBookmarkSimple };
+  if (item.type === 'ink') return { label: 'Drawing', Icon: PiScribbleLoop };
+  if (item.note) return { label: 'Note', Icon: PiNotePencil };
+  return { label: 'Highlight', Icon: PiHighlighter };
+};
 
 interface BooknoteItemProps {
   bookKey: string;
@@ -32,6 +46,8 @@ interface BooknoteItemProps {
   isNearest?: boolean;
   onClick?: () => void;
   inlineNoteEditing?: boolean;
+  selected?: boolean;
+  onToggleSelection?: (id: string) => void;
 }
 
 const BooknoteItem: React.FC<BooknoteItemProps> = ({
@@ -40,18 +56,26 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
   isNearest,
   onClick,
   inlineNoteEditing,
+  selected,
+  onToggleSelection,
 }) => {
   const _ = useTranslation();
   const { envConfig, appService } = useEnv();
   const { settings } = useSettingsStore();
-  const { getConfig, saveConfig, updateBooknotes } = useBookDataStore();
-  const { getProgress, getView, getViewsById, getViewSettings } = useReaderStore();
+  const getConfig = useBookDataStore((s) => s.getConfig);
+  const saveConfig = useBookDataStore((s) => s.saveConfig);
+  const updateBooknotes = useBookDataStore((s) => s.updateBooknotes);
+  const { getView, getViewsById, getViewSettings } = useReaderStore();
   const { setNotebookEditAnnotation, setNotebookVisible } = useNotebookStore();
 
   const globalReadSettings = settings.globalReadSettings;
   const customColors = globalReadSettings.customHighlightColors;
 
   const { text, cfi, note } = item;
+  const kind = kindOf(item);
+  const kindIconSize = useResponsiveSize(12);
+  const { isEink, isColorEink } = settings.globalViewSettings;
+  const markColor = isEink && isColorEink ? getHighlightColorHex(settings, item.color) : undefined;
   const isBookmark = item.type === 'bookmark';
   const saveBooknoteNoteText = useSaveBooknoteNoteText(bookKey);
   const saveBookmarkText = (draftText: string) => {
@@ -75,7 +99,7 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
   const separatorWidth = useResponsiveSize(3);
   const size18 = useResponsiveSize(18);
 
-  const progress = getProgress(bookKey);
+  const progress = useBookProgress(bookKey);
   // Active highlight: keep visual "current" state but don't scroll from the
   // item itself anymore — the parent (virtualized) BooknoteView handles
   // scrolling via virtuosoRef.scrollToIndex, avoiding N getBoundingClientRect
@@ -96,16 +120,13 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
   const revealOnHover = !appService?.isIOSApp;
   const itemRef = useRef<HTMLLIElement>(null);
   const longPressedRef = useRef(false);
-  const { handlers: longPressHandlers } = useLongPress(
-    {
-      onLongPress: () => {
-        longPressedRef.current = true;
-        itemRef.current?.focus({ preventScroll: true });
-      },
-      threshold: 300,
+  const { handlers: longPressHandlers } = useLongPress({
+    onLongPress: () => {
+      longPressedRef.current = true;
+      itemRef.current?.focus({ preventScroll: true });
     },
-    [],
-  );
+    threshold: 300,
+  });
 
   const handleClickItem = (event: React.MouseEvent | React.KeyboardEvent) => {
     event.preventDefault();
@@ -113,23 +134,23 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
       longPressedRef.current = false;
       return;
     }
+    if (followHtmlLink(event)) return;
     eventDispatcher.dispatch('navigate', { bookKey, cfi });
 
     onClick?.();
-    getView(bookKey)?.goTo(cfi);
+    getView(bookKey)?.goTo(cfi, { focus: true, step: 'booknotes' });
   };
 
   const deleteNote = (note: BookNote) => {
     if (!bookKey) return;
     const config = getConfig(bookKey);
     if (!config) return;
-    const { booknotes = [] } = config;
-    booknotes.forEach((item) => {
-      if (item.id === note.id) {
-        item.deletedAt = nextBooknoteStamp(item);
-        const views = getViewsById(bookKey.split('-')[0]!);
-        views.forEach((view) => removeBookNoteOverlays(view, item));
-      }
+    // As a new object: a drawing's page and file compare it with the one they hold.
+    const booknotes = (config.booknotes ?? []).map((item) => {
+      if (item.id !== note.id) return item;
+      const views = getViewsById(bookKey.split('-')[0]!);
+      views.forEach((view) => removeBookNoteOverlays(view, item));
+      return { ...item, deletedAt: nextBooknoteStamp(item) };
     });
     const updatedConfig = updateBooknotes(bookKey, booknotes);
     if (updatedConfig) {
@@ -177,7 +198,7 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
 
   const editNoteInline = () => startEdit(item.note || '');
 
-  if (inlineEditMode) {
+  if (inlineEditMode && !onToggleSelection) {
     return (
       <div
         data-testid='booknote-note-editor'
@@ -188,7 +209,7 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
         )}
       >
         {/* Same anatomy as AnnotationNoteEditor — the field, then a
-            bottom-right Cancel/Save row — so a note reads the same whichever
+            bottom-end Cancel/Save row — so a note reads the same whichever
             editor opened it. This one keeps its content height: it sits in a
             list row, not in a sized popup or sheet. */}
         <div className='flex flex-col gap-2 p-2'>
@@ -203,7 +224,10 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
             spellCheck={false}
             autoFocus
           />
-          <div className='flex shrink-0 justify-end gap-3' dir='ltr'>
+          <div
+            className='flex shrink-0 justify-end gap-3'
+            dir={getDirFromUILanguage() === 'rtl' ? 'rtl' : 'ltr'}
+          >
             <TextButton onClick={cancelEdit}>{_('Cancel')}</TextButton>
             <TextButton onClick={save} disabled={isBookmark && !draftText}>
               {_('Save')}
@@ -224,7 +248,7 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
   return (
     <li
       // eslint-disable-next-line jsx-a11y/no-noninteractive-element-to-interactive-role
-      role='button'
+      role={onToggleSelection ? undefined : 'button'}
       aria-current={isCurrent ? 'page' : undefined}
       className={clsx(
         'booknote-item border-base-300 content group relative my-2 cursor-pointer rounded-lg p-2',
@@ -234,83 +258,129 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
         'transition-all duration-300 ease-in-out',
       )}
       ref={itemRef}
-      tabIndex={0}
-      onClick={handleClickItem}
-      {...(!revealOnHover && {
-        onPointerDown: (e: React.PointerEvent) => {
-          longPressedRef.current = false;
-          longPressHandlers.onPointerDown(e);
-        },
-        onPointerMove: longPressHandlers.onPointerMove,
-        onPointerUp: longPressHandlers.onPointerUp,
-        onPointerCancel: longPressHandlers.onPointerCancel,
-        onPointerLeave: longPressHandlers.onPointerLeave,
-      })}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          handleClickItem(e);
-        } else {
-          e.stopPropagation();
-        }
-      }}
+      tabIndex={onToggleSelection ? undefined : 0}
+      onClick={
+        onToggleSelection
+          ? (e) => {
+              e.preventDefault();
+              onToggleSelection(item.id);
+            }
+          : handleClickItem
+      }
+      {...(!onToggleSelection &&
+        !revealOnHover && {
+          onPointerDown: (e: React.PointerEvent) => {
+            longPressedRef.current = false;
+            longPressHandlers.onPointerDown(e);
+          },
+          onPointerMove: longPressHandlers.onPointerMove,
+          onPointerUp: longPressHandlers.onPointerUp,
+          onPointerCancel: longPressHandlers.onPointerCancel,
+          onPointerLeave: longPressHandlers.onPointerLeave,
+        })}
+      onKeyDown={
+        onToggleSelection
+          ? undefined
+          : (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                handleClickItem(e);
+              } else {
+                e.stopPropagation();
+              }
+            }
+      }
     >
-      <div
-        className={clsx('min-h-4 p-0 transition-all duration-300 ease-in-out')}
-        style={
-          {
-            '--top-override': '0.7rem',
-            '--end-override': '0.3rem',
-          } as React.CSSProperties
-        }
-      >
-        {item.note && (
-          <div
-            className='content prose prose-sm font-size-sm'
-            dir='auto'
-            dangerouslySetInnerHTML={{ __html: noteHtml }}
-          ></div>
+      <div className='flex items-start gap-2'>
+        {onToggleSelection ? (
+          <input
+            type='checkbox'
+            className='checkbox checkbox-sm shrink-0'
+            checked={selected ?? false}
+            aria-label={(item.text || item.note || '').slice(0, 80).trim() || _('Annotation')}
+            // The card's own click toggles it; don't let this one bubble there too.
+            onClick={(e) => e.stopPropagation()}
+            onChange={() => onToggleSelection(item.id)}
+          />
+        ) : (
+          <span
+            role='img'
+            aria-label={_(kind.label)}
+            className={clsx(
+              'flex h-5 w-5 shrink-0 items-center justify-center rounded-full',
+              !markColor && 'eink-inverted bg-base-content/10 text-base-content/60',
+            )}
+            style={
+              markColor
+                ? {
+                    backgroundColor: markColor,
+                    color: tinycolor.mostReadable(markColor, ['#000', '#fff']).toHexString(),
+                  }
+                : undefined
+            }
+          >
+            <kind.Icon size={kindIconSize} aria-hidden='true' />
+          </span>
         )}
-        <div className='flex items-start'>
+        <div
+          className={clsx('min-h-4 min-w-0 flex-1 p-0 transition-all duration-300 ease-in-out')}
+          style={
+            {
+              '--top-override': '0.7rem',
+              '--end-override': '0.3rem',
+            } as React.CSSProperties
+          }
+        >
           {item.note && (
             <div
-              className='me-2 mt-2.5 min-h-full self-stretch rounded-xl bg-gray-300'
-              style={{
-                minWidth: `${separatorWidth}px`,
-              }}
+              className='content prose prose-sm font-size-sm'
+              dir='auto'
+              dangerouslySetInnerHTML={{ __html: noteHtml }}
             ></div>
           )}
-          <div className={clsx('content font-size-sm line-clamp-3', item.note && 'mt-2')}>
-            <span
-              className={clsx(
-                'booknote-text inline leading-normal',
-                item.note && 'content font-size-xs text-base-content',
-                (item.style === 'underline' || item.style === 'squiggly') &&
-                  'underline decoration-2',
-                item.style === 'highlight' && 'rounded-[4px] px-[2px] py-[1px]',
-                item.style === 'squiggly' && 'decoration-wavy',
-              )}
-              style={
-                {
-                  ...(item.style === 'highlight'
-                    ? {
-                        backgroundColor: `color-mix(in srgb, ${customColors[item.color as HighlightColor] || item.color} calc(var(--overlayer-highlight-opacity, 0.3) * 100%), transparent)`,
-                      }
-                    : {}),
-                  ...(item.style === 'underline' || item.style === 'squiggly'
-                    ? {
-                        textDecorationColor: `color-mix(in srgb, ${customColors[item.color as HighlightColor] || item.color} 80%, transparent)`,
-                      }
-                    : {}),
-                } as React.CSSProperties
-              }
-            >
-              {text || ''}
-            </span>
+          <div className='flex items-start'>
+            {item.note && (
+              <div
+                className='me-2 mt-2.5 min-h-full self-stretch rounded-xl bg-gray-300'
+                style={{
+                  minWidth: `${separatorWidth}px`,
+                }}
+              ></div>
+            )}
+            <div className={clsx('content font-size-sm line-clamp-3', item.note && 'mt-2')}>
+              <span
+                className={clsx(
+                  'booknote-text inline leading-normal',
+                  item.note && 'content font-size-xs text-base-content',
+                  (item.style === 'underline' || item.style === 'squiggly') &&
+                    'underline decoration-2',
+                  item.style === 'highlight' && 'rounded-[4px] px-[2px] py-[1px]',
+                  item.style === 'squiggly' && 'decoration-wavy',
+                )}
+                style={
+                  {
+                    ...(item.style === 'highlight'
+                      ? {
+                          backgroundColor: `color-mix(in srgb, ${customColors[item.color as HighlightColor] || item.color} calc(var(--overlayer-highlight-opacity, 0.3) * 100%), transparent)`,
+                        }
+                      : {}),
+                    ...(item.style === 'underline' || item.style === 'squiggly'
+                      ? {
+                          textDecorationColor: `color-mix(in srgb, ${customColors[item.color as HighlightColor] || item.color} 80%, transparent)`,
+                        }
+                      : {}),
+                  } as React.CSSProperties
+                }
+              >
+                {text || (item.type === 'ink' ? _('Drawing') : '')}
+              </span>
+              {item.type === 'ink' && <InkPreview drawing={item} maxHeight={80} />}
+            </div>
           </div>
         </div>
       </div>
       {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions */}
       <div
+        hidden={!!onToggleSelection}
         className={clsx(
           'max-h-0 overflow-hidden p-0',
           'transition-[max-height] duration-300 ease-in-out',
@@ -332,6 +402,7 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
             'flex cursor-default items-center justify-between py-2',
             isEditable && 'flex-col',
           )}
+          dir={getDirFromUILanguage() === 'rtl' ? 'rtl' : 'ltr'}
         >
           <div className='flex w-full items-center gap-1 truncate'>
             <span className='truncate text-sm text-gray-500 sm:text-xs'>
@@ -339,10 +410,7 @@ const BooknoteItem: React.FC<BooknoteItemProps> = ({
             </span>
             <BooknoteTimeLabel createdAt={item.createdAt} />
           </div>
-          <div
-            className={clsx('flex items-center justify-end gap-4', isEditable && 'w-full')}
-            dir='ltr'
-          >
+          <div className={clsx('flex items-center justify-end gap-4', isEditable && 'w-full')}>
             <button
               onClick={handleCopyLink}
               className={clsx(

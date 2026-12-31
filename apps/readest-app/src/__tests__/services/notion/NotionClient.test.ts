@@ -1,15 +1,18 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { NOTION_API_BASE_URL, NOTION_API_VERSION } from '@/services/constants';
 import { isTauriAppPlatform } from '@/services/environment';
 import { getAccessToken } from '@/utils/access';
 import {
+  DEFAULT_NOTION_NOTE_TEMPLATE,
   normalizeNotionObjectId,
   NotionClient,
   type NotionSyncStoreLike,
 } from '@/services/notion/NotionClient';
 import type { BookNote } from '@/types/book';
 import type { NotionSettings } from '@/types/settings';
+import { buildAnnotationAppUrl, buildAnnotationWebUrl } from '@/utils/deeplink';
 
 vi.mock('@tauri-apps/plugin-http', () => ({ fetch: vi.fn() }));
 vi.mock('@/services/environment', () => ({ isTauriAppPlatform: vi.fn(() => false) }));
@@ -58,6 +61,7 @@ const makeStore = () => {
         if (key.startsWith(`${targetId}:${bookHash}:`)) notes.delete(key);
       }
     }),
+    copyBookMappings: vi.fn(async () => {}),
     getNoteMapping: vi.fn(
       async (targetId, bookHash, noteId) => notes.get(`${targetId}:${bookHash}:${noteId}`) ?? null,
     ),
@@ -365,6 +369,93 @@ describe('NotionClient note sync', () => {
     ).toHaveLength(5);
   });
 
+  test('links the book and note markers to pages that open in Readest', async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
+      .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(
+        jsonResponse({ results: Array.from({ length: 5 }, (_, i) => ({ id: `block-${i}` })) }),
+      );
+
+    await new NotionClient(makeSettings(), makeStore().store).syncBookNotes(
+      'book-hash',
+      'Book',
+      [makeNote()],
+      () => 'Chapter',
+    );
+
+    const createBody = JSON.parse((fetchMock.mock.calls[1]![1] as RequestInit).body as string);
+    const appendBody = JSON.parse((fetchMock.mock.calls[2]![1] as RequestInit).body as string);
+    expect(createBody.children[0].paragraph.rich_text[0].text.link.url).toBe(
+      'https://web.readest.com/reader/book-hash',
+    );
+    const noteLink = appendBody.children[1].paragraph.rich_text[0].text.link.url as string;
+    expect(noteLink).toMatch(
+      new RegExp(
+        `^${buildAnnotationWebUrl({
+          bookHash: 'book-hash',
+          noteId: 'note-1',
+          cfi: 'epubcfi(/6/2!/4)',
+        }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}&notion=[0-9a-f]{32}\\.5$`,
+      ),
+    );
+  });
+
+  test('recovers pages and notes whose markers were written by an earlier release', async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
+      .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(
+        jsonResponse({ results: Array.from({ length: 5 }, (_, i) => ({ id: `block-${i}` })) }),
+      );
+    await new NotionClient(makeSettings(), makeStore().store).syncBookNotes(
+      'book-hash',
+      'Book',
+      [makeNote()],
+      () => 'Chapter',
+    );
+    const createBody = JSON.parse((fetchMock.mock.calls[1]![1] as RequestInit).body as string);
+    const appendBody = JSON.parse((fetchMock.mock.calls[2]![1] as RequestInit).body as string);
+    type LinkedParagraph = { paragraph: { rich_text: { text: { link: { url: string } } }[] } };
+    const withLink = (block: LinkedParagraph, url: string) => {
+      const copy = structuredClone(block);
+      copy.paragraph.rich_text[0]!.text.link.url = url;
+      return copy;
+    };
+    const noteLink = new URL(appendBody.children[1].paragraph.rich_text[0].text.link.url);
+    const [payloadHash, blockCount] = noteLink.searchParams.get('notion')!.split('.');
+    const remoteChildren = [
+      withLink(createBody.children[0], 'https://readest.com/notion-sync/book/book-hash'),
+      appendBody.children[0],
+      withLink(
+        appendBody.children[1],
+        `https://readest.com/notion-sync/note/book-hash/note-1/${payloadHash}/${blockCount}`,
+      ),
+      ...appendBody.children.slice(2),
+    ].map((block, index) => ({ ...block, id: `block-${index}` }));
+
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ results: [{ id: PAGE_ID }], has_more: false }))
+      .mockResolvedValueOnce(jsonResponse({ results: remoteChildren, has_more: false }));
+    const freshStore = makeStore();
+    const recovered = await new NotionClient(makeSettings(), freshStore.store).syncBookNotes(
+      'book-hash',
+      'Book',
+      [makeNote()],
+      () => 'Chapter',
+    );
+
+    expect(recovered).toEqual({ success: true, inserted: 0, updated: 0, deleted: 0, skipped: 1 });
+    expect(freshStore.notes.get(`${TARGET_ID}:book-hash:note-1`)?.blockIds).toEqual([
+      'block-1',
+      'block-2',
+      'block-3',
+      'block-4',
+      'block-5',
+    ]);
+  });
+
   test('recovers an append whose successful upstream response was lost', async () => {
     const { store } = makeStore();
     let committedChildren: Array<Record<string, unknown>> = [];
@@ -567,6 +658,217 @@ describe('NotionClient note sync', () => {
     expect(appendBody.children).toHaveLength(10);
   });
 
+  test('colours each quote with its highlight colour and writes the note as a callout', async () => {
+    const { store } = makeStore();
+    const notes = [
+      makeNote({ color: 'violet' }),
+      makeNote({ id: 'note-2', color: '#123456', note: '' }),
+    ];
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
+      .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(
+        jsonResponse({ results: Array.from({ length: 9 }, (_, i) => ({ id: `block-${i}` })) }),
+      );
+
+    await new NotionClient(makeSettings(), store).syncBookNotes(
+      'book-hash',
+      'Book',
+      notes,
+      () => 'Chapter',
+    );
+
+    const appendBody = JSON.parse((fetchMock.mock.calls[2]![1] as RequestInit).body as string);
+    const quotes = appendBody.children.filter((block: { type: string }) => block.type === 'quote');
+    expect(quotes.map((block: { quote: { color: string } }) => block.quote.color)).toEqual([
+      'purple_background',
+      'default',
+    ]);
+    const callouts = appendBody.children.filter(
+      (block: { type: string }) => block.type === 'callout',
+    );
+    expect(callouts).toHaveLength(1);
+    expect(callouts[0].callout.rich_text[0].text.content).toBe('My note');
+    expect(callouts[0].callout.icon).toEqual({ type: 'emoji', emoji: '📝' });
+  });
+
+  test('renders each note through a custom Markdown template', async () => {
+    const { store } = makeStore();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
+      .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(
+        jsonResponse({ results: Array.from({ length: 7 }, (_, i) => ({ id: `block-${i}` })) }),
+      );
+    const settings = {
+      ...makeSettings(),
+      useCustomTemplate: true,
+      customTemplate: [
+        '## {{ chapter.title }} · {{ title }}',
+        '',
+        '> {{ annotation.text }}',
+        '',
+        '---',
+        '',
+        '> [!TIP]',
+        '> **Note:** {{ annotation.note }}',
+        '',
+        '- page {{ annotation.page }}',
+        '- [source](https://example.com)',
+      ].join('\n'),
+    };
+
+    await new NotionClient(settings, store).syncBookNotes(
+      'book-hash',
+      'Book',
+      [makeNote({ color: 'green', page: 12 })],
+      () => 'Chapter',
+    );
+
+    const { children } = JSON.parse((fetchMock.mock.calls[2]![1] as RequestInit).body as string);
+    expect(children.map((block: { type: string }) => block.type)).toEqual([
+      'divider',
+      'paragraph',
+      'heading_2',
+      'quote',
+      'callout',
+      'bulleted_list_item',
+      'bulleted_list_item',
+    ]);
+    expect(children[2].heading_2.rich_text[0].text.content).toBe('Chapter · Book');
+    expect(children[3].quote.color).toBe('green_background');
+    expect(children[3].quote.rich_text[0].text.content).toBe('Highlighted text');
+    expect(children[4].callout.icon).toEqual({ type: 'emoji', emoji: '💡' });
+    expect(children[4].callout.rich_text).toEqual([
+      expect.objectContaining({ text: { content: 'Note:' }, annotations: { bold: true } }),
+      expect.objectContaining({ text: { content: ' My note' } }),
+    ]);
+    expect(children[5].bulleted_list_item.rich_text[0].text.content).toBe('page 12');
+    expect(children[6].bulleted_list_item.rich_text[0].text).toEqual({
+      content: 'source',
+      link: { url: 'https://example.com' },
+    });
+  });
+
+  test('the default template renders the built-in layout', async () => {
+    const appended = async (settings: NotionSettings) => {
+      fetchMock.mockReset();
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
+        .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+        .mockResolvedValueOnce(
+          jsonResponse({ results: Array.from({ length: 5 }, (_, i) => ({ id: `block-${i}` })) }),
+        );
+      await new NotionClient(settings, makeStore().store).syncBookNotes(
+        'book-hash',
+        'Book',
+        [
+          makeNote({
+            color: 'blue',
+            text: 'First paragraph\n\n# Not a heading, __init__ *b* [c](https://d.e) 1. x',
+            note: 'Note one\n\nNote **two**',
+          }),
+        ],
+        () => 'Chapter *1*',
+      );
+      const { children } = JSON.parse((fetchMock.mock.calls[2]![1] as RequestInit).body as string);
+      return children.slice(2);
+    };
+
+    expect(
+      await appended({
+        ...makeSettings(),
+        useCustomTemplate: true,
+        customTemplate: DEFAULT_NOTION_NOTE_TEMPLATE,
+      }),
+    ).toEqual(await appended(makeSettings()));
+  });
+
+  test('gives the template the annotation web link as its link', async () => {
+    const { store } = makeStore();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
+      .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(
+        jsonResponse({ results: Array.from({ length: 4 }, (_, i) => ({ id: `block-${i}` })) }),
+      );
+    const settings = {
+      ...makeSettings(),
+      useCustomTemplate: true,
+      customTemplate: '[Open]({{ annotation.link }})\n\n{{ annotation.appLink }}',
+    };
+
+    await new NotionClient(settings, store).syncBookNotes(
+      'book-hash',
+      'Book',
+      [makeNote()],
+      () => null,
+    );
+
+    const { children } = JSON.parse((fetchMock.mock.calls[2]![1] as RequestInit).body as string);
+    const link = { bookHash: 'book-hash', noteId: 'note-1', cfi: 'epubcfi(/6/2!/4)' };
+    expect(children[2].paragraph.rich_text[0].text.link).toEqual({
+      url: buildAnnotationWebUrl(link),
+    });
+    expect(children[3].paragraph.rich_text[0].text.content).toBe(buildAnnotationAppUrl(link));
+  });
+
+  test('rewrites synced notes when the custom template changes', async () => {
+    const { store } = makeStore();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
+      .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(
+        jsonResponse({ results: Array.from({ length: 5 }, (_, i) => ({ id: `block-${i}` })) }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
+      .mockResolvedValueOnce(
+        jsonResponse({ results: Array.from({ length: 3 }, (_, i) => ({ id: `new-${i}` })) }),
+      )
+      .mockResolvedValue(jsonResponse({ archived: true }));
+
+    await new NotionClient(makeSettings(), store).syncBookNotes(
+      'book-hash',
+      'Book',
+      [makeNote()],
+      () => 'Chapter',
+    );
+    const templated = await new NotionClient(
+      { ...makeSettings(), useCustomTemplate: true, customTemplate: '> {{ annotation.text }}' },
+      store,
+    ).syncBookNotes('book-hash', 'Book', [makeNote()], () => 'Chapter');
+
+    expect(templated).toEqual({ success: true, inserted: 0, updated: 1, deleted: 0, skipped: 0 });
+  });
+
+  test('rewrites a synced note when its highlight colour changes', async () => {
+    const { store } = makeStore();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
+      .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(
+        jsonResponse({ results: Array.from({ length: 4 }, (_, i) => ({ id: `block-${i}` })) }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
+      .mockResolvedValueOnce(
+        jsonResponse({ results: Array.from({ length: 4 }, (_, i) => ({ id: `new-${i}` })) }),
+      )
+      .mockResolvedValue(jsonResponse({ archived: true }));
+    const client = new NotionClient(makeSettings(), store);
+
+    await client.syncBookNotes('book-hash', 'Book', [makeNote({ color: 'yellow' })], () => null);
+    const recoloured = await client.syncBookNotes(
+      'book-hash',
+      'Book',
+      [makeNote({ color: 'green' })],
+      () => null,
+    );
+
+    expect(recoloured).toEqual({ success: true, inserted: 0, updated: 1, deleted: 0, skipped: 0 });
+  });
+
   test('records replacement blocks before deleting stale blocks so a retry cannot append twice', async () => {
     const { store, pages, notes, writes } = makeStore();
     pages.set(`${TARGET_ID}:book-hash`, {
@@ -585,6 +887,7 @@ describe('NotionClient note sync', () => {
     });
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
       .mockResolvedValueOnce(
         jsonResponse({ results: Array.from({ length: 5 }, (_, i) => ({ id: `new-${i}` })) }),
       )
@@ -604,11 +907,11 @@ describe('NotionClient note sync', () => {
       expect.objectContaining({ blockIds: ['new-0', 'new-1', 'new-2', 'new-3', 'new-4'] }),
     );
     expect(replacementWrite!.staleBlockIds).toEqual(['old-1', 'old-2']);
-    expect(fetchMock.mock.calls.slice(2).map((call) => call[0])).toEqual([
+    expect(fetchMock.mock.calls.slice(3).map((call) => call[0])).toEqual([
       '/api/notion/blocks/old-1',
       '/api/notion/blocks/old-2',
     ]);
-    expect((fetchMock.mock.calls[2]![1] as RequestInit).method).toBe('DELETE');
+    expect((fetchMock.mock.calls[3]![1] as RequestInit).method).toBe('DELETE');
     expect(writes.at(-1)!.staleBlockIds).toEqual([]);
   });
 
@@ -630,6 +933,7 @@ describe('NotionClient note sync', () => {
     });
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
       .mockResolvedValueOnce(
         jsonResponse({ results: Array.from({ length: 5 }, (_, i) => ({ id: `new-${i}` })) }),
       )
@@ -649,7 +953,10 @@ describe('NotionClient note sync', () => {
     expect(interrupted.success).toBe(false);
     expect(resumed).toEqual({ success: true, inserted: 0, updated: 0, deleted: 0, skipped: 1 });
     expect(
-      fetchMock.mock.calls.filter(([url]) => url === `/api/notion/blocks/${PAGE_ID}/children`),
+      fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          url === `/api/notion/blocks/${PAGE_ID}/children` && init?.method === 'PATCH',
+      ),
     ).toHaveLength(1);
     expect(fetchMock.mock.calls.filter(([url]) => url === '/api/notion/blocks/old-1')).toHaveLength(
       2,
@@ -673,7 +980,10 @@ describe('NotionClient note sync', () => {
       blockIds: ['old-1'],
       staleBlockIds: [],
     });
-    fetchMock.mockResolvedValueOnce(jsonResponse({ id: 'old-1', archived: true }));
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ id: PAGE_ID }))
+      .mockResolvedValueOnce(jsonResponse({ results: [], has_more: false }))
+      .mockResolvedValueOnce(jsonResponse({ id: 'old-1', archived: true }));
 
     const result = await new NotionClient(makeSettings(), store).syncBookNotes(
       'book-hash',
@@ -683,8 +993,11 @@ describe('NotionClient note sync', () => {
     );
 
     expect(result).toEqual({ success: true, inserted: 0, updated: 0, deleted: 1, skipped: 0 });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect((fetchMock.mock.calls[0]![1] as RequestInit).method).toBe('DELETE');
+    expect(fetchMock.mock.calls.map(([, init]) => (init as RequestInit).method)).toEqual([
+      'GET',
+      'GET',
+      'DELETE',
+    ]);
   });
 
   test('splits rich text at 2,000 characters and keeps append batches under 100 blocks', async () => {
@@ -726,6 +1039,7 @@ describe('NotionClient note sync', () => {
   test('resumes after a later append batch fails without replaying an earlier successful batch', async () => {
     const { store } = makeStore();
     const appendBodies: string[] = [];
+    const onPage: { id: string }[] = [];
     let appendNumber = 0;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url === `/api/notion/data_sources/${TARGET_ID}/query`) {
@@ -733,14 +1047,15 @@ describe('NotionClient note sync', () => {
       }
       if (url === '/api/notion/pages') return jsonResponse({ id: PAGE_ID });
       if (url === `/api/notion/pages/${PAGE_ID}`) return jsonResponse({ id: PAGE_ID });
+      if (init?.method === 'GET') return jsonResponse({ results: onPage, has_more: false });
       const body = init?.body as string;
       appendBodies.push(body);
       appendNumber += 1;
       if (appendNumber === 2) return jsonResponse({ message: 'interrupted' }, 500);
-      const children = JSON.parse(body).children as unknown[];
-      return jsonResponse({
-        results: children.map((_, i) => ({ id: `batch-${appendNumber}-${i}` })),
-      });
+      const children = JSON.parse(body).children as object[];
+      const results = children.map((child, i) => ({ ...child, id: `batch-${appendNumber}-${i}` }));
+      onPage.push(...results);
+      return jsonResponse({ results });
     });
     const client = new NotionClient(makeSettings(), store);
     const hugeNote = makeNote({ text: '🙂'.repeat(120_000), note: '' });

@@ -18,6 +18,9 @@ export interface TimelineSentence {
   markName: string;
   range: Range;
   text: string;
+  // The line on the lyric sheet, where it isn't `text`: Word Lens glosses in
+  // parentheses.
+  lyric?: string;
   // Known-exact duration (seconds at rate 1.0), set only when the source
   // carries real timings — recorded narration read from EPUB Media Overlays.
   // It outranks the measured/estimated tiers and is not text-keyed, so two
@@ -78,7 +81,9 @@ export class SectionTimeline {
       const duration =
         measured ?? estimateSentenceSeconds(sentence.text, this.#lang, this.#voiceId);
       this.#durations[i] = duration;
-      this.#measured[i] = measured !== undefined;
+      // A sentence with nothing to speak (estimated at 0 s) is never
+      // synthesized: it is as known as a measured one.
+      this.#measured[i] = measured !== undefined || duration === 0;
       this.#prefix[i] = sum;
       sum += duration;
     }
@@ -88,6 +93,19 @@ export class SectionTimeline {
   // Seconds at the current rate.
   getDuration(): number {
     return this.#total / this.#rate;
+  }
+
+  // Where buffered audio ends, as a fraction of the timeline, while sentence
+  // `index` plays: through the run of measured (synthesized) sentences that
+  // starts there. Prefetched audio is measured as it arrives, so this is the
+  // player's buffer bar; it stays correct when playback resumes mid-section.
+  getBufferedFraction(index: number): number {
+    if (this.#total <= 0 || index < 0 || index >= this.#durations.length) return 0;
+    let end = this.#prefix[index]!;
+    for (let i = index; i < this.#durations.length && this.#measured[i]; i++) {
+      end += this.#durations[i]!;
+    }
+    return end / this.#total;
   }
 
   // Duration-weighted fraction of the timeline backed by measured (exact)

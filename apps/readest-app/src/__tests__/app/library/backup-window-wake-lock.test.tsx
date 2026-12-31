@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -17,7 +18,8 @@ vi.mock('@/hooks/useFileSelector', () => ({
   useFileSelector: () => ({ selectFiles: mocks.selectFiles }),
 }));
 vi.mock('@/store/libraryStore', () => ({
-  useLibraryStore: () => ({ setLibrary: vi.fn() }),
+  useLibraryStore: (select: (s: { setLibrary: () => void }) => unknown) =>
+    select({ setLibrary: vi.fn() }),
 }));
 vi.mock('@/hooks/useTranslation', () => ({
   useTranslation: () => (key: string, options?: Record<string, string | number>) => {
@@ -76,7 +78,7 @@ describe('BackupWindow screen wake lock (#6291)', () => {
     });
     expect(lastWakeLockRequest()).toBe(false);
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Backup Library' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Create Backup' }));
     await waitFor(() => expect(lastWakeLockRequest()).toBe(true));
     expect(mocks.useScreenWakeLock).toHaveBeenLastCalledWith(
       true,
@@ -100,12 +102,37 @@ describe('BackupWindow screen wake lock (#6291)', () => {
       setBackupDialogVisible(true);
     });
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Restore Library' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore from Backup' }));
     await waitFor(() => expect(lastWakeLockRequest()).toBe(true));
 
     await act(async () => {
       finishRestore({ booksAdded: 0, booksUpdated: 0 });
     });
     expect(lastWakeLockRequest()).toBe(false);
+  });
+});
+
+describe('BackupWindow and the copy of a picked backup (#9889)', () => {
+  it.each(['finishes', 'fails'])('discards the copy when the restore %s', async (outcome) => {
+    const events: string[] = [];
+    const picked = Object.assign(new File([], 'backup.zip'), {
+      close: vi.fn(async () => void events.push('close')),
+      discardTemporaryCopy: vi.fn(async () => void events.push('discard')),
+    });
+    appService.openFile.mockResolvedValueOnce(picked);
+    mocks.selectFiles.mockResolvedValue({ files: [{ path: 'content://com.example/backup.zip' }] });
+    mocks.restoreFromBackupZip.mockImplementation(async () => {
+      events.push('restore');
+      if (outcome === 'fails') throw new Error('Invalid backup file');
+      return { booksAdded: 0, booksUpdated: 0 };
+    });
+
+    render(<BackupWindow onPullLibrary={vi.fn()} />);
+    await act(async () => {
+      setBackupDialogVisible(true);
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore from Backup' }));
+
+    await waitFor(() => expect(events).toEqual(['restore', 'close', 'discard']));
   });
 });

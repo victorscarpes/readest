@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, cleanup, screen, fireEvent } from '@testing-library/react';
 
@@ -11,6 +12,7 @@ import { render, cleanup, screen, fireEvent } from '@testing-library/react';
  */
 
 let currentIsFixedLayout = false;
+let savedPullDown: boolean | undefined;
 
 vi.mock('@/context/EnvContext', () => ({
   useEnv: () => ({ envConfig: {}, appService: { isMobileApp: false } }),
@@ -33,7 +35,11 @@ vi.mock('@/store/readerStore', () => ({
   useReaderStore: () => ({
     getView: () => stubView,
     getViews: () => [],
-    getViewSettings: () => ({ scrolled: false, noContinuousScroll: false }),
+    getViewSettings: () => ({
+      scrolled: false,
+      noContinuousScroll: false,
+      disablePullDownToBookmark: savedPullDown,
+    }),
     recreateViewer: vi.fn(),
   }),
 }));
@@ -63,6 +69,7 @@ vi.mock('@/helpers/settings', () => ({
 
 vi.mock('@/services/environment', () => ({
   isTauriAppPlatform: () => false,
+  getInitializedAppService: () => null,
 }));
 
 vi.mock('@/utils/share', () => ({
@@ -79,7 +86,10 @@ vi.mock('@/components/settings/PageTurnerSettings', () => ({
   default: () => null,
 }));
 
-vi.mock('@/utils/style', () => ({ getStyles: () => '' }));
+vi.mock('@/utils/style', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/utils/style')>()),
+  getStyles: () => '',
+}));
 vi.mock('@/utils/config', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/utils/config')>()),
   getMaxInlineSize: () => 720,
@@ -100,6 +110,7 @@ const scrolledModeSwitch = () =>
 afterEach(() => {
   cleanup();
   currentIsFixedLayout = false;
+  savedPullDown = undefined;
   applyPageTurnAttributes.mockClear();
 });
 
@@ -117,6 +128,7 @@ describe('Settings > Behavior > Scroll', () => {
       false,
       false,
     );
+    savedPullDown = true;
     fireEvent.click(toggle);
     expect(saveViewSettings).toHaveBeenLastCalledWith(
       {},
@@ -176,5 +188,27 @@ describe('Scrolled Mode and the page-turn attributes', () => {
     fireEvent.click(scrolledModeSwitch()!);
 
     expect(applyPageTurnAttributes).toHaveBeenCalled();
+  });
+});
+
+// #6872: Open Images follows the global/book scope like the other behavior
+// settings, so a choice made with global settings on reaches every book.
+describe('Settings > Behavior > Open Images', () => {
+  it('saves the gesture with the global scope, with no per-book note', () => {
+    render(<ControlPanel bookKey='test' onRegisterReset={() => {}} />);
+    expect(screen.queryByText('For this book only')).toBeNull();
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Open Images' }), {
+      target: { value: 'longPress' },
+    });
+
+    expect(saveViewSettings).toHaveBeenLastCalledWith(
+      {},
+      'test',
+      'imageViewerGesture',
+      'longPress',
+      false,
+      false,
+    );
   });
 });

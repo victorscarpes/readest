@@ -40,9 +40,12 @@ export const useTTSDownloads = (
   bookKey: string,
   getController: () => TTSController | null,
   isOpen: boolean,
+  // The session's clients are initialized, so its engine and voice are
+  // chosen: a download started earlier would use the default engine.
+  clientsReady: boolean,
 ): UseTTSDownloadsResult => {
   const _ = useTranslation();
-  const { getBookData } = useBookDataStore();
+  const getBookData = useBookDataStore((s) => s.getBookData);
   const [chapters, setChapters] = useState<DownloadChapter[]>([]);
   const [statuses, setStatuses] = useState<Map<number, SectionCacheStatus>>(new Map());
   const [cacheBytes, setCacheBytes] = useState(0);
@@ -63,18 +66,18 @@ export const useTTSDownloads = (
   // Bind the book to the manager while a download-capable session is live so
   // queued items — including rows restored from a previous session — process.
   useEffect(() => {
-    if (!supported) return;
+    if (!supported || !clientsReady) return;
     ttsDownloadManager.attachController(bookHash, getController);
     return () => ttsDownloadManager.detachController(bookHash);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [supported, bookHash]);
+  }, [supported, clientsReady, bookHash]);
 
   useEffect(() => {
     let cancelled = false;
     setChapters([]);
     if (!controller) return;
-    const toc = getBookData(bookKey)?.bookDoc?.toc ?? [];
     const view = controller.view;
+    const toc = getBookData(bookKey)?.bookDoc?.toc ?? view?.book?.toc ?? [];
     const sectionCount = view?.book?.sections?.length ?? 0;
     if (!sectionCount) return;
     // PDF destinations resolve asynchronously; never start this work during render.
@@ -111,18 +114,12 @@ export const useTTSDownloads = (
     setCacheBytes(bytes);
   }, [getController]);
 
-  // Refresh on open so badges reflect what playback has already cached.
-  useEffect(() => {
-    if (isOpen) void refresh();
-  }, [isOpen, refresh]);
-
-  // Refresh when the queue set changes (a chapter completed or failed);
+  // Refresh on open and when the queue set changes (a chapter completed or failed);
   // progress-only updates must not re-read the database.
   const itemSnapshot = items.map((item) => `${item.id}:${item.status}`).join('|');
   useEffect(() => {
     if (isOpen) void refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, itemSnapshot]);
+  }, [isOpen, itemSnapshot, refresh]);
 
   const itemFor = useCallback(
     (chapter: DownloadChapter) =>
@@ -132,9 +129,9 @@ export const useTTSDownloads = (
 
   const downloadChapter = useCallback(
     (chapter: DownloadChapter) => {
-      if (!clearingRef.current) ttsDownloadManager.queueChapter(bookHash, chapter);
+      if (!clearingRef.current) ttsDownloadManager.queueChapter(bookHash, chapter, getController());
     },
-    [bookHash],
+    [bookHash, getController],
   );
 
   const downloadAll = useCallback(() => {
@@ -142,8 +139,9 @@ export const useTTSDownloads = (
     ttsDownloadManager.queueAll(
       bookHash,
       chapters.filter((c) => chapterDownloadStatus(c, statuses) !== 'complete'),
+      getController(),
     );
-  }, [bookHash, chapters, statuses]);
+  }, [bookHash, chapters, statuses, getController]);
 
   const cancelChapter = useCallback(
     (chapter: DownloadChapter) => {
@@ -162,12 +160,14 @@ export const useTTSDownloads = (
     clearingRef.current = true;
     setClearing(true);
     const ctrl = getController();
+    const release = ttsDownloadManager.retainLibraryBook(bookHash);
     try {
       await ttsDownloadManager.removeBook(bookHash);
       if (!ctrl) return;
       await ctrl.clearDownloads();
       await refresh();
     } finally {
+      release?.();
       clearingRef.current = false;
       setClearing(false);
     }

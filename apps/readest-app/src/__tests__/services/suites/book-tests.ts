@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { Book, BookNote } from '@/types/book';
 import { AppService } from '@/types/system';
+import { DocumentLoader } from '@/libs/document';
+import { SectionProgress } from 'foliate-js/progress.js';
 
 function makeFakeBook(overrides: Partial<Book> = {}): Book {
   return {
@@ -134,6 +136,18 @@ export function bookTests(
       expect(content.file.size).toBeGreaterThan(0);
     });
 
+    it('should record at import the page count the reader shows (#6662)', async () => {
+      const service = getService();
+      const books: Book[] = [];
+      const book = await service.importBook(await getBookFile('sample-alice.epub'), books);
+
+      const content = await service.loadBookContent(book!);
+      const { book: bookDoc } = await new DocumentLoader(content.file).open();
+      const { location } = new SectionProgress(bookDoc.sections, 1500, 1600).getProgress(0, 0);
+      expect(book!.pageCount).toBeGreaterThan(0);
+      expect(book!.pageCount).toBe(location.total);
+    });
+
     it('should throw when loading content for non-existent book', async () => {
       const service = getService();
       await expect(service.loadBookContent(makeFakeBook())).rejects.toThrow();
@@ -248,6 +262,23 @@ export function bookTests(
       const oldUpdatedAt = book!.updatedAt;
       await service.refreshBookMetadata(book!);
       expect(book!.updatedAt).toBe(oldUpdatedAt);
+    });
+  });
+
+  describe('Extract cover (#8299)', () => {
+    it('reads the cover embedded in the book file, not the stored cover.png', async () => {
+      const service = getService();
+      const book = await service.importBook(await getBookFile('sample-alice.epub'), []);
+      // Native import stores a downscaled cover.png, so compare with the file's own cover.
+      const { file } = await service.loadBookContent(book!);
+      const { book: bookDoc } = await new DocumentLoader(file).open();
+      const embedded = await (await bookDoc.getCover())!.arrayBuffer();
+      await service.writeFile(`${book!.hash}/cover.png`, 'Books', new Uint8Array([1, 2, 3]).buffer);
+
+      const cover = await service.extractBookCover(book!);
+
+      expect(cover?.size).toBe(embedded.byteLength);
+      expect(await cover!.arrayBuffer()).toStrictEqual(embedded);
     });
   });
 }

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { HexColorInput, HexColorPicker } from 'react-colorful';
 import { CgColorPicker } from 'react-icons/cg';
+import { useCloseOnEscape } from '@/hooks/useCloseOnEscape';
 
 type ColorInputProps = {
   label: string;
@@ -54,16 +55,26 @@ const ColorInput: React.FC<ColorInputProps> = ({
     onChange(colorResultHex);
   };
 
+  // Wherever the focus is: the popup stays open while it moves elsewhere by
+  // keyboard, which never fires the mousedown that closes it. A second picker
+  // can open that way too, and then the newer one closes first.
+  useCloseOnEscape(isOpen, () => {
+    setIsOpen(false);
+    // Closed is "settled" here too, or the auto-save callers would show the new
+    // color and keep the old one stored.
+    onCommit?.();
+  });
+
   // Anchored positioning only applies from `sm` up; below that the popup is
   // rendered as a centered floating card (see the popup container classes) so
   // it can never overflow the panel and cause horizontal scrolling.
   const getPickerPositionClass = () => {
     if (pickerPosition === 'right') {
-      return 'sm:start-auto sm:end-0 sm:translate-x-0';
+      return 'sm:start-auto sm:end-0 sm:translate-x-0 sm:rtl:translate-x-0';
     } else if (pickerPosition === 'center') {
       return 'sm:start-1/2';
     }
-    return 'sm:start-0 sm:translate-x-0';
+    return 'sm:start-0 sm:translate-x-0 sm:rtl:translate-x-0';
   };
 
   return (
@@ -90,7 +101,7 @@ const ColorInput: React.FC<ColorInputProps> = ({
       {isOpen && (
         <div
           ref={pickerRef}
-          className={`fixed start-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 sm:absolute sm:top-full sm:mt-2 sm:translate-y-0 flex flex-col gap-2 rounded-lg border not-eink:border-base-300/50 bg-base-100 p-3 not-eink:shadow-xl items-center ${getPickerPositionClass()}`}
+          className={`fixed start-1/2 top-1/2 z-50 -translate-x-1/2 rtl:translate-x-1/2 -translate-y-1/2 sm:absolute sm:top-full sm:mt-2 sm:translate-y-0 flex flex-col gap-2 rounded-lg border not-eink:border-base-300/50 bg-base-100 p-3 not-eink:shadow-xl items-center ${getPickerPositionClass()}`}
         >
           <HexColorPicker
             color={value}

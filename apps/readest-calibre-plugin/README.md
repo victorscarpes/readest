@@ -77,20 +77,51 @@ Re-push behavior:
   upload time).
 - **File changed** (e.g. re-converted) → the new file is uploaded with fresh
   embedded metadata and *replaces* the old entry: reading status, grouping,
-  progress and the library date carry over, the old entry is removed and its
-  cloud files are deleted. Notes and reading positions re-attach when
-  title/authors are unchanged (Readest matches book versions by metadata
-  identity).
+  reading position and the library date carry over, the old entry is removed
+  and its cloud files are deleted. Notes re-attach when title/authors are
+  unchanged (Readest matches book versions by metadata identity).
 - Books pushed by older plugin versions (or dragged into Readest manually)
   are recognized too: their entry hash doubles as the raw-file fingerprint.
 
 ## Development
 
 Pure-logic modules (`api.py`, `wire.py`, `oauth.py`) have no calibre or Qt
-dependencies and are covered by unit tests:
+dependencies and are covered by unit tests; `worker.py` is tested with
+stand-ins for both:
 
 ```sh
 make test    # python3 -m unittest discover -s tests
+```
+
+### Translations
+
+The plugin UI is localized with gettext: user-visible strings in the source
+are wrapped in `_()` (singular) or `ngettext(singular, plural, n)` (plural),
+and each module that uses them calls `load_translations()` at the top — that
+is the hook calibre provides for plugins. calibre then picks the language
+from *Preferences → Interface → Look & feel → Language* (or the
+`CALIBRE_OVERRIDE_LANG` environment variable) and loads
+`translations/<lang>.mo` from the plugin zip, falling back from e.g. `de_DE`
+to `de`. English is the source language, so there is no `en` catalog.
+
+Translations live in `translations/` as standard `.po` files (`readest.pot`
+is the template); the compiled `.mo` files are committed alongside them so
+`make zip` needs nothing but `zip`. After changing strings in the source:
+
+```sh
+make pot    # refresh translations/readest.pot from the source
+# edit translations/*.po (or: python3 scripts/i18n.py new LANG for a new one)
+make mo     # validate and compile every .po to its .mo
+make test
+```
+
+`translations/` holds catalogs for German, Spanish, French, Italian, Japanese,
+Korean, Polish, Portuguese (Portugal and Brazil), Russian, and Chinese
+(Simplified, Traditional, and Hong Kong); other languages show the English
+text. To try one without changing calibre's UI language:
+
+```sh
+CALIBRE_OVERRIDE_LANG=ja calibre
 ```
 
 The wire protocol mirrors what the Readest apps and `readest.koplugin` use:

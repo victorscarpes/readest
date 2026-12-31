@@ -6,7 +6,8 @@ import type {
 } from './settings';
 import type { ReplicaRow } from './replica';
 
-export type BookshelfLayout = 'carousel' | 'grid' | 'list';
+/** 'masonry' is never stored: it comes from the View menu when a shelf renders. */
+export type BookshelfLayout = 'carousel' | 'grid' | 'list' | 'masonry';
 export type BookshelfFieldKind = 'text' | 'collection' | 'number' | 'date' | 'boolean';
 export type BookshelfDateUnit = 'days' | 'months' | 'years';
 export type BookshelfOperator =
@@ -43,6 +44,15 @@ export interface BookshelfSort {
   thenBy: LibrarySecondarySortByType;
   thenAscending: boolean;
 }
+/** A list of an OPDS catalog shown as a bookshelf (#8688). */
+export interface BookshelfOPDSList {
+  /** The page of the catalog that lists the books. */
+  url: string;
+  title: string;
+  /** The saved catalog whose login it needs, the same on every device. */
+  catalogId?: string;
+  catalogName: string;
+}
 export interface BookshelfDefinition {
   id: string;
   /** Empty built-in names are translated at render time. */
@@ -55,6 +65,12 @@ export interface BookshelfDefinition {
   coverFit?: LibraryCoverFitType;
   /** Older definitions inherit the legacy library cover appearance. */
   skeuomorphicCovers?: boolean;
+  /** Badges each book cover with its page count (#6909). */
+  showPageCount?: boolean;
+  /** Books without art get the neutral title panel instead of a colored cover (#7549). */
+  plainPlaceholderCovers?: boolean;
+  /** Grid and carousel tiles show the cover alone, edge to edge, with no title below (#7746). */
+  coverOnly?: boolean;
   filters: BookshelfFilterGroup;
   /** Missing on older definitions; inherit the View menu's grouping by default. */
   useGlobalGrouping?: boolean;
@@ -62,10 +78,18 @@ export interface BookshelfDefinition {
   /** Missing on older definitions; all shelves inherit global sorting by default. */
   useGlobalSort?: boolean;
   sort: BookshelfSort;
+  /** Hydrated from separate bounded replica records; never embedded in a definition. */
+  manualOrder?: Record<string, string[]>;
+  /** Original reorder time per scope, hydrated from item-order records. */
+  manualOrderUpdatedAt?: Record<string, number>;
+  customSortFallback?: BookshelfSort;
   /** Retained for older saved definitions; carousel results are no longer capped. */
   limit?: number;
   exclusive: boolean;
   includeExclusiveBooks: boolean;
+  shareXRay?: boolean;
+  /** Shows this list instead of library books. */
+  opds?: BookshelfOPDSList;
 }
 export interface BookshelfReplicaRow extends ReplicaRow {
   /** Cache of a new anonymous shelf whose journal is authoritative until publication. */

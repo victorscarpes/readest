@@ -57,14 +57,21 @@ export interface ResolvedNightlyUpdate {
   signature: string; // artifact signature
 }
 
+// Android ships one APK per ABI group. osArch() reports the ABI of the loaded
+// native library, so it picks the APK this install can actually run.
+export const getAndroidPlatformKey = (osArchVal: string): string => {
+  if (osArchVal === 'aarch64') return 'android-arm64';
+  if (osArchVal === 'arm') return 'android-armv7';
+  return 'android-legacy';
+};
+
 export const getNightlyPlatformKey = (
   osTypeVal: string,
   osArchVal: string,
   isPortable: boolean,
   isAppImage: boolean,
 ): string | null => {
-  if (osTypeVal === 'android')
-    return osArchVal === 'aarch64' ? 'android-arm64' : 'android-universal';
+  if (osTypeVal === 'android') return getAndroidPlatformKey(osArchVal);
   if (osTypeVal === 'macos') return osArchVal === 'aarch64' ? 'darwin-aarch64' : 'darwin-x86_64';
   // Match the arch explicitly so a 32-bit (or otherwise unknown) arch yields no
   // nightly rather than mis-routing to aarch64.
@@ -103,17 +110,14 @@ export const resolveNightlyUpdate = async (
   currentVersion: string,
   platformKey: string,
   fetchFn: FetchFn,
+  endpoints = [READEST_NIGHTLY_UPDATER_FILE, READEST_UPDATER_FILE],
 ): Promise<ResolvedNightlyUpdate | null> => {
-  const [nightly, stable] = await Promise.all([
-    fetchManifest(fetchFn, READEST_NIGHTLY_UPDATER_FILE),
-    fetchManifest(fetchFn, READEST_UPDATER_FILE),
-  ]);
-  const sources: Array<[UpdateManifest | null, string]> = [
-    [nightly, READEST_NIGHTLY_UPDATER_FILE],
-    [stable, READEST_UPDATER_FILE],
-  ];
+  const manifests = await Promise.all(endpoints.map((url) => fetchManifest(fetchFn, url)));
+  // No manifest loaded: the check failed, it didn't find "no update".
+  if (!manifests.some(Boolean)) throw new Error('Failed to fetch update manifests');
   const candidates: ResolvedNightlyUpdate[] = [];
-  for (const [manifest, endpoint] of sources) {
+  for (const [i, endpoint] of endpoints.entries()) {
+    const manifest = manifests[i];
     if (!manifest?.version) continue;
     const entry = manifest.platforms?.[platformKey];
     if (!entry?.url || !entry?.signature) continue; // platform-eligibility filter
@@ -150,15 +154,25 @@ export const checkForAppUpdates = async (
   const OS_TYPE = osType();
 
   try {
-    if (updateChannel === 'nightly') {
-      const platformKey = getNightlyPlatformKey(
-        OS_TYPE,
-        osArch(),
-        Boolean(process.env['NEXT_PUBLIC_PORTABLE_APP']),
-        Boolean((window as { __READEST_IS_APPIMAGE?: boolean }).__READEST_IS_APPIMAGE),
-      );
+    // An e-reader's package updates the nightlies' way on the stable channel too:
+    // Tauri's updater has no installer for it.
+    const packageKey = window.__READEST_PACKAGE;
+    if (updateChannel === 'nightly' || packageKey) {
+      const platformKey =
+        packageKey ??
+        getNightlyPlatformKey(
+          OS_TYPE,
+          osArch(),
+          Boolean(process.env['NEXT_PUBLIC_PORTABLE_APP']),
+          Boolean((window as { __READEST_IS_APPIMAGE?: boolean }).__READEST_IS_APPIMAGE),
+        );
       if (!platformKey) return false;
-      const resolved = await resolveNightlyUpdate(getAppVersion(), platformKey, fetch);
+      const resolved = await resolveNightlyUpdate(
+        getAppVersion(),
+        platformKey,
+        fetch,
+        updateChannel === 'nightly' ? undefined : [READEST_UPDATER_FILE],
+      );
       if (resolved) {
         setUpdaterWindowVisible(true, resolved.version, getAppVersion(), true, resolved);
         return true;
@@ -181,10 +195,7 @@ export const checkForAppUpdates = async (
         const response = await fetch(READEST_UPDATER_FILE, { connectTimeout: 5000 });
         const data = await response.json();
         const isNewer = semver.gt(data.version, getAppVersion());
-        if (
-          isNewer &&
-          ('android-arm64' in data.platforms || 'android-universal' in data.platforms)
-        ) {
+        if (isNewer && getAndroidPlatformKey(osArch()) in data.platforms) {
           setUpdaterWindowVisible(true, data.version!, getAppVersion());
         }
         return isNewer;

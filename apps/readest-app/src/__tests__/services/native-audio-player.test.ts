@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -75,6 +76,31 @@ describe('NativeAudioPlayer', () => {
     await player.shutdown();
   });
 
+  test('holds the clock at a chunk start until the native player reports it playing', async () => {
+    // AVPlayer can take a few hundred ms to open the next item. A clock run
+    // ahead from the event lights the second word, then the next poll pulls it
+    // back to the first.
+    let now = 1000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const position = { session: 7, index: 0, positionMs: 0, playing: false };
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === 'plugin:native-tts|playout_control') return { session: 7 } as unknown;
+      if (cmd === 'plugin:native-tts|playout_position') return position as unknown;
+      return undefined as unknown;
+    });
+    const events: WebAudioPlayerEvent[] = [];
+    const { player, generation } = await startedPlayer(events);
+    vi.mocked(invoke).mockClear();
+
+    playoutEvents!({ type: 'chunk-start', session: 7, index: 0 });
+    expect(invoke).toHaveBeenCalledWith('plugin:native-tts|playout_position');
+    await Promise.resolve();
+    now += 400;
+    expect(player.getPlaybackPosition(generation)).toEqual({ chunkIndex: 0, mediaTimeSec: 0 });
+    await player.shutdown();
+    vi.mocked(performance.now).mockRestore();
+  });
+
   test('events from a stale native session are ignored', async () => {
     const events: WebAudioPlayerEvent[] = [];
     const { player, generation } = await startedPlayer(events);
@@ -92,13 +118,27 @@ describe('NativeAudioPlayer', () => {
     await player.shutdown();
   });
 
+  test('keeps taking utterances while fewer than 12 wait ahead of the playhead', async () => {
+    const events: WebAudioPlayerEvent[] = [];
+    const { player, generation } = await startedPlayer(events);
+    for (let queued = 1; queued <= 11; queued++) {
+      await player.scheduleRawChunk(generation, queued - 1, new ArrayBuffer(4), { gapSec: 0 });
+      const ready = await Promise.race([
+        player.waitUntilReady(generation),
+        new Promise((r) => setTimeout(() => r('blocked'), 0)),
+      ]);
+      expect({ queued, ready }).toEqual({ queued, ready: true });
+    }
+    await player.shutdown();
+  });
+
   test('backpressure blocks past the pending budget and releases on chunk-start', async () => {
     const events: WebAudioPlayerEvent[] = [];
     const { player, generation } = await startedPlayer(events);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 12; i++) {
       await player.scheduleRawChunk(generation, i, new ArrayBuffer(4), { gapSec: 0 });
     }
-    // 3 scheduled, none started: the budget (3) is exhausted.
+    // 12 scheduled, none started: the budget (12) is exhausted.
     let ready: boolean | null = null;
     void player.waitUntilReady(generation).then((r) => {
       ready = r;
@@ -114,7 +154,7 @@ describe('NativeAudioPlayer', () => {
   test('abort resolves pending waiters false and aborts natively', async () => {
     const events: WebAudioPlayerEvent[] = [];
     const { player, generation } = await startedPlayer(events);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 12; i++) {
       await player.scheduleRawChunk(generation, i, new ArrayBuffer(4), { gapSec: 0 });
     }
     const pending = player.waitUntilReady(generation);
@@ -123,7 +163,7 @@ describe('NativeAudioPlayer', () => {
     await Promise.resolve();
     expect(controlCalls.some((c) => c.action === 'abort')).toBe(true);
     // A dead generation never schedules.
-    const durationSec = await player.scheduleRawChunk(generation, 3, new ArrayBuffer(4), {
+    const durationSec = await player.scheduleRawChunk(generation, 12, new ArrayBuffer(4), {
       gapSec: 0,
     });
     expect(durationSec).toBe(0);
@@ -140,6 +180,38 @@ describe('NativeAudioPlayer', () => {
     expect(player.isUserPaused()).toBe(false);
     expect(controlCalls.some((c) => c.action === 'resume')).toBe(true);
     await player.shutdown();
+  });
+
+  test('pausing freezes the clock where it is, and resuming waits for the player', async () => {
+    let now = 1000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    let position = { session: 7, index: 0, positionMs: 1000, playing: true };
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === 'plugin:native-tts|playout_control') return { session: 7 } as unknown;
+      if (cmd === 'plugin:native-tts|playout_position') return position as unknown;
+      return undefined as unknown;
+    });
+    const events: WebAudioPlayerEvent[] = [];
+    const { player, generation } = await startedPlayer(events);
+    playoutEvents!({ type: 'chunk-start', session: 7, index: 0 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 200ms past the last poll: pausing must not drop back to the polled 1.0s.
+    now += 200;
+    await player.pauseContext();
+    expect(player.getPlaybackPosition(generation)?.mediaTimeSec).toBeCloseTo(1.2);
+
+    // AVPlayer is not rendering yet when the resume command returns.
+    position = { session: 7, index: 0, positionMs: 1200, playing: false };
+    vi.mocked(invoke).mockClear();
+    await player.resumeContext();
+    expect(invoke).toHaveBeenCalledWith('plugin:native-tts|playout_position');
+    await Promise.resolve();
+    now += 400;
+    expect(player.getPlaybackPosition(generation)?.mediaTimeSec).toBeCloseTo(1.2);
+    await player.shutdown();
+    vi.mocked(performance.now).mockRestore();
   });
 
   test('rate changes are applied live', async () => {

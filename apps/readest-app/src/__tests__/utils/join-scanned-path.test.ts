@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 
 import { joinScannedPath } from '@/utils/path';
@@ -16,6 +17,10 @@ describe('joinScannedPath', () => {
   it('joins posix roots with forward slashes', () => {
     expect(joinScannedPath('/lib/watched', 'SciFi/dune.epub')).toBe('/lib/watched/SciFi/dune.epub');
     expect(joinScannedPath('/lib/watched', 'loose.epub')).toBe('/lib/watched/loose.epub');
+  });
+
+  it('takes a backslash in a posix root as part of its name', () => {
+    expect(joinScannedPath('/lib/Saga\\12', 'dune.epub')).toBe('/lib/Saga\\12/dune.epub');
   });
 
   it('joins windows roots with backslashes', () => {

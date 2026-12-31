@@ -1,9 +1,9 @@
-export type CustomTranslatorType = 'openai-compatible' | 'deepl';
+export type CustomTranslatorType = 'openai-compatible' | 'deepl' | 'apple-intelligence';
 
 /**
  * A user-configured translation backend. Registered alongside the built-in
  * translators as `custom:<id>`; synced as the `custom_translator` replica kind
- * with `apiKey` encrypted.
+ * with `apiKey` and `customHeaders` encrypted.
  */
 export interface CustomTranslator {
   id: string;
@@ -14,6 +14,12 @@ export interface CustomTranslator {
   apiKey?: string;
   model?: string;
   temperature?: number;
+  /** 'off' asks the service to skip the model's thinking; unset keeps the model's default. */
+  thinking?: 'off';
+  /** Sent with each request; `{{session}}` is filled in. Unused for DeepL. */
+  customHeaders?: Record<string, string>;
+  /** JSON object put over the request body (see withExtraBody). Unused for DeepL. */
+  extraBody?: string;
   disabled?: boolean;
   addedAt: number;
   updatedAt: number;

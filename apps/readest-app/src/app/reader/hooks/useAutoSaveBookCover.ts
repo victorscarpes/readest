@@ -5,6 +5,8 @@ import { useBookDataStore } from '@/store/bookDataStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { throttle } from '@/utils/throttle';
 import { getCoverFilename, getLocalBookFilename } from '@/utils/book';
+import { renderFallbackCover } from '@/utils/cover';
+import { svg2png } from '@/utils/svg';
 import { eventDispatcher } from '@/utils/event';
 import { isTauriAppPlatform } from '@/services/environment';
 
@@ -22,19 +24,46 @@ export const useBookCoverAutoSave = (bookKey: string) => {
           const book = bookData?.book;
           const savedBookHash = settings.savedBookCoverForLockScreen;
           const savedCoverPath = settings.savedBookCoverForLockScreenPath;
-          if (appService && book && savedBookHash && savedBookHash !== book?.hash) {
+          if (appService && book && savedBookHash) {
             try {
+              // A cover the user picked sets `coverUpdatedAt`, but not if it failed
+              // to upload: then it only differs from the recorded hash (#9772).
+              const coverHash = await appService.computeCoverHash(book);
+              const isPicked =
+                !!coverHash &&
+                (!!book.coverUpdatedAt || (!!book.coverHash && book.coverHash !== coverHash));
+              // A new picture is saved again, also for the last book. It can arrive
+              // after the edit does, from another device.
+              const coverId = isPicked ? `${book.hash}:${coverHash}` : book.hash;
+              if (savedBookHash === coverId) return;
+
               const lastCoverFilename = 'last-book-cover.png';
               const builtinImagesPath = await appService.resolveFilePath('', 'Images');
               const useBuiltinDest = !savedCoverPath || savedCoverPath === builtinImagesPath;
 
-              const wroteFullCover = await tryWriteFullCoverFromBook(
-                appService,
-                book,
-                lastCoverFilename,
-                useBuiltinDest ? null : savedCoverPath,
-              );
-              if (!wroteFullCover) {
+              // The file of the book still holds the cover the user replaced.
+              const wroteFullCover =
+                !isPicked &&
+                (await tryWriteFullCoverFromBook(
+                  appService,
+                  book,
+                  lastCoverFilename,
+                  useBuiltinDest ? null : savedCoverPath,
+                ));
+              if (!wroteFullCover && !coverHash) {
+                // The book has no cover at all: save the library's title and
+                // author placeholder instead of leaving the lock screen blank.
+                const fallback = await renderFallbackCover(book);
+                if (useBuiltinDest) {
+                  await appService.writeFile(lastCoverFilename, 'Images', fallback);
+                } else {
+                  await appService.writeFile(
+                    `${savedCoverPath}/${lastCoverFilename}`,
+                    'None',
+                    fallback,
+                  );
+                }
+              } else if (!wroteFullCover) {
                 // Fallback: copy the on-disk thumbnail (still a valid PNG/JPEG
                 // payload — webview / system image loaders sniff by header).
                 const coverPath = await appService.resolveFilePath(getCoverFilename(book), 'Books');
@@ -50,7 +79,7 @@ export const useBookCoverAutoSave = (bookKey: string) => {
                 }
               }
 
-              settings.savedBookCoverForLockScreen = book.hash;
+              settings.savedBookCoverForLockScreen = coverId;
               useSettingsStore.getState().setSettings(settings);
               useSettingsStore.getState().saveSettings(envConfig, settings);
             } catch (error) {
@@ -143,10 +172,14 @@ async function tryWriteFullCoverFromBook(
     const bytes = raw.bytes instanceof Uint8Array ? raw.bytes : new Uint8Array(raw.bytes);
     // BaseAppService.writeFile accepts ArrayBuffer; slice into a fresh
     // ArrayBuffer (not ArrayBufferLike) to satisfy the lib.dom typings.
-    const ab = bytes.buffer.slice(
+    let ab = bytes.buffer.slice(
       bytes.byteOffset,
       bytes.byteOffset + bytes.byteLength,
     ) as ArrayBuffer;
+    // Screensavers can't decode SVG (#8445): rasterize it like the import does.
+    if (raw.mime === 'image/svg+xml') {
+      ab = await (await svg2png(new Blob([ab], { type: raw.mime }))).arrayBuffer();
+    }
     if (externalDestDir) {
       await appService.writeFile(`${externalDestDir}/${destFilename}`, 'None', ab);
     } else {

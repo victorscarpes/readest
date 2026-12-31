@@ -1,3 +1,4 @@
+import { bookDataStoreHooks } from '@/__tests__/helpers/book-data-store-mock';
 import React from 'react';
 import {
   act,
@@ -9,9 +10,13 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ParagraphOverlay from '@/app/reader/components/paragraph/ParagraphOverlay';
+import Popup from '@/components/Popup';
 import { useParagraphMode } from '@/app/reader/hooks/useParagraphMode';
 import type { FoliateView } from '@/types/view';
 import { eventDispatcher } from '@/utils/event';
+import { hasReaderControlsOverlay, hasReaderModal } from '@/app/reader/utils/readerOverlay';
+import { handleKeydown } from '@/app/reader/utils/iframeEventHandlers';
+import { ParagraphIterator } from '@/utils/paragraph';
 import {
   getParagraphActionForKey,
   getParagraphActionForZone,
@@ -48,17 +53,18 @@ let mockIsFixedLayout = false;
 const mockBooksData: Record<string, { config?: { booknotes?: unknown[] } }> = {};
 
 vi.mock('@/store/bookDataStore', () => ({
-  useBookDataStore: (selector?: (state: unknown) => unknown) => {
+  ...bookDataStoreHooks((selector?: (state: unknown) => unknown) => {
     const state = {
       getBookData: () => ({ isFixedLayout: mockIsFixedLayout }),
       booksData: mockBooksData,
     };
     return selector ? selector(state) : state;
-  },
+  }),
 }));
 
+const platform = vi.hoisted(() => ({ isMobileApp: false }));
 vi.mock('@/context/EnvContext', () => ({
-  useEnv: () => ({ envConfig: {}, appService: { hasSafeAreaInset: false } }),
+  useEnv: () => ({ envConfig: {}, appService: { hasSafeAreaInset: false, ...platform } }),
 }));
 
 // Highlight colours resolve through the read settings (custom colours first);
@@ -84,7 +90,10 @@ global.ResizeObserver = class ResizeObserver {
   constructor(private readonly callback: ResizeObserverCallback) {}
 
   observe(target: Element) {
-    this.callback([{ target } as ResizeObserverEntry], this);
+    this.callback(
+      [{ target, contentRect: target.getBoundingClientRect() } as ResizeObserverEntry],
+      this,
+    );
   }
 
   disconnect() {}
@@ -110,6 +119,8 @@ function createMockView(docs: Document[], initialPrimaryIndex: number) {
 
   const renderer = {
     primaryIndex: initialPrimaryIndex,
+    atStart: false,
+    atLastPage: false,
     getContents: vi.fn(() => contents),
     nextSection: vi.fn(async () => {
       renderer.primaryIndex = Math.min(renderer.primaryIndex + 1, contents.length - 1);
@@ -239,6 +250,170 @@ describe('paragraph mode', () => {
     await waitFor(() => {
       expect(renderer.goTo).toHaveBeenLastCalledWith(expect.objectContaining({ index: 1 }));
     });
+  });
+
+  it.each([
+    'next',
+    'prev',
+  ] as const)('preserves repeated %s paragraph events during a section transition', async (direction) => {
+    const firstDoc = createDoc('<p>First A</p><p>First B</p>');
+    const secondDoc = createDoc('<p>Second A</p><p>Second B</p>');
+    const { view, renderer } = createMockView([firstDoc, secondDoc], direction === 'next' ? 0 : 1);
+    let finishTransition: (() => void) | undefined;
+    const transition = direction === 'next' ? renderer.nextSection : renderer.prevSection;
+    transition.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finishTransition = () => {
+            renderer.primaryIndex = direction === 'next' ? 1 : 0;
+            resolve();
+          };
+        }),
+    );
+    const viewRef = { current: view } as React.RefObject<FoliateView | null>;
+    render(<HookHarness view={viewRef} />);
+    await waitFor(() => expect(hookApi?.paragraphState.currentRange).toBeTruthy());
+    if (direction === 'next') {
+      await act(async () => {
+        await hookApi?.goToNextParagraph();
+      });
+    }
+
+    let firstPress = Promise.resolve();
+    let secondPress = Promise.resolve();
+    await act(async () => {
+      firstPress = eventDispatcher.dispatch(`paragraph-${direction}`, { bookKey: 'book-1' });
+    });
+    await waitFor(() => expect(transition).toHaveBeenCalledOnce());
+    await act(async () => {
+      secondPress = eventDispatcher.dispatch(`paragraph-${direction}`, { bookKey: 'book-1' });
+      finishTransition!();
+      await Promise.all([firstPress, secondPress]);
+    });
+    await waitFor(() => {
+      expect(hookApi?.paragraphState.currentRange?.toString()).toBe(
+        direction === 'next' ? 'Second B' : 'First A',
+      );
+    });
+    expect(transition).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    'next',
+    'prev',
+  ] as const)('does not wait on repeated %s book-boundary events before reversing', async (direction) => {
+    const timers = vi
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((handler, timeout) =>
+        realSetTimeout(handler, typeof timeout === 'number' && timeout < 1000 ? 0 : timeout),
+      );
+    const doc = createDoc('<p>First</p><p>Last</p>');
+    const { view, renderer } = createMockView([doc], 0);
+    renderer.atStart = true;
+    renderer.atLastPage = true;
+    render(<HookHarness view={{ current: view }} />);
+    await waitFor(() => expect(hookApi?.paragraphState.currentRange).toBeTruthy());
+    if (direction === 'next') {
+      await act(async () => {
+        await hookApi?.goToNextParagraph();
+      });
+    }
+    timers.mockClear();
+    await act(async () => {
+      await Promise.all([
+        eventDispatcher.dispatch(`paragraph-${direction}`, { bookKey: 'book-1' }),
+        eventDispatcher.dispatch(`paragraph-${direction}`, { bookKey: 'book-1' }),
+        eventDispatcher.dispatch(direction === 'next' ? 'paragraph-prev' : 'paragraph-next', {
+          bookKey: 'book-1',
+        }),
+      ]);
+    });
+    expect(hookApi?.paragraphState.currentRange?.toString()).toBe(
+      direction === 'next' ? 'First' : 'Last',
+    );
+    expect(timers).not.toHaveBeenCalledWith(expect.any(Function), 750);
+  });
+
+  it.each([
+    'next',
+    'prev',
+  ] as const)('waits for an existing page turn when the %s section move returns early', async (direction) => {
+    const firstDoc = createDoc('<p>First A</p><p>First B</p>');
+    const secondDoc = createDoc('<p>Second A</p><p>Second B</p>');
+    const { view, renderer } = createMockView([firstDoc, secondDoc], direction === 'next' ? 0 : 1);
+    const transition = direction === 'next' ? renderer.nextSection : renderer.prevSection;
+    transition.mockImplementation(async () => {
+      setTimeout(() => {
+        renderer.primaryIndex = direction === 'next' ? 1 : 0;
+      }, 0);
+    });
+    render(<HookHarness view={{ current: view }} />);
+    await waitFor(() => expect(hookApi?.paragraphState.currentRange).toBeTruthy());
+    if (direction === 'next') {
+      await act(async () => {
+        await hookApi?.goToNextParagraph();
+      });
+    }
+    await act(async () => {
+      await eventDispatcher.dispatch(`paragraph-${direction}`, { bookKey: 'book-1' });
+    });
+    expect(hookApi?.paragraphState.currentRange?.toString()).toBe(
+      direction === 'next' ? 'Second A' : 'First B',
+    );
+  });
+
+  it('reports a failed paragraph event and still runs the next event', async () => {
+    const doc = createDoc('<p>First</p><p>Second</p><p>Third</p>');
+    const { view } = createMockView([doc], 0);
+    render(<HookHarness view={{ current: view }} />);
+    await waitFor(() => expect(hookApi?.paragraphState.currentRange?.toString()).toBe('First'));
+    const failure = new Error('Paragraph move failed');
+    vi.spyOn(ParagraphIterator.prototype, 'next').mockImplementationOnce(() => {
+      throw failure;
+    });
+    await act(async () => {
+      await expect(eventDispatcher.dispatch('paragraph-next', { bookKey: 'book-1' })).rejects.toBe(
+        failure,
+      );
+    });
+    await act(async () => {
+      await eventDispatcher.dispatch('paragraph-next', { bookKey: 'book-1' });
+    });
+    expect(hookApi?.paragraphState.currentRange?.toString()).toBe('Second');
+  });
+
+  it('moves across the chunks of a section rendered in chunks', async () => {
+    // foliate-js renders a huge section as chunk documents that share its
+    // spine index; each holds hidden placeholders for the other chunks.
+    const firstChunk = createDoc('<p>End of chunk one</p><p data-foliate-chunk="1"></p>');
+    const secondChunk = createDoc(
+      '<p data-foliate-chunk="0"></p><p>Start of chunk two</p><p>More of chunk two</p>',
+    );
+    const chunks = [firstChunk, secondChunk];
+    let primary = 0;
+    const { view, renderer } = createMockView(chunks, 0);
+    renderer.getContents.mockImplementation(() => [
+      { doc: chunks[primary]!, index: 0 },
+      { doc: chunks[1 - primary]!, index: 0 },
+    ]);
+    renderer.nextSection.mockImplementation(async () => {
+      primary = 1;
+    });
+    const viewRef = { current: view } as React.RefObject<FoliateView | null>;
+
+    render(<HookHarness view={viewRef} />);
+    await waitFor(() => {
+      expect(hookApi?.paragraphState.currentRange?.toString()).toContain('End of chunk one');
+    });
+
+    await act(async () => {
+      await hookApi?.goToNextParagraph();
+    });
+
+    await waitFor(() => {
+      expect(hookApi?.paragraphState.currentRange?.toString()).toContain('Start of chunk two');
+    });
+    expect(renderer.nextSection).toHaveBeenCalledTimes(1);
   });
 
   it('resumes without scrolling the underlying view so repeated enter/exit cannot rewind (#4717)', async () => {
@@ -405,7 +580,7 @@ describe('paragraph mode', () => {
     });
   });
 
-  const renderVisibleOverlay = async (onClose: () => void) => {
+  const renderVisibleOverlay = async (onClose: () => void, settings = {}) => {
     const overlayBookKey = 'overlay-book';
     const doc = createDoc('<p>Hello world</p>');
     const paragraph = doc.querySelector('p')!;
@@ -415,7 +590,9 @@ describe('paragraph mode', () => {
     const { container } = render(
       <ParagraphOverlay
         bookKey={overlayBookKey}
-        viewSettings={{ writingMode: 'horizontal-tb', vertical: false, rtl: false } as never}
+        viewSettings={
+          { writingMode: 'horizontal-tb', vertical: false, rtl: false, ...settings } as never
+        }
         onClose={onClose}
       />,
     );
@@ -483,6 +660,64 @@ describe('paragraph mode', () => {
     expect(dispatchSpy).not.toHaveBeenCalledWith('paragraph-prev', { bookKey: overlayBookKey });
   });
 
+  it('selects nothing under a resting finger while that is off (#10174)', async () => {
+    // Whether the page lets the webview select, as it asks before it does.
+    const selects = async (settings: object, pointerType: string) => {
+      const { container } = await renderVisibleOverlay(vi.fn(), settings);
+      const paragraph = container.querySelector('.paragraph-content')!;
+      const down = new MouseEvent('pointerdown', { bubbles: true });
+      paragraph.dispatchEvent(Object.assign(down, { pointerType }));
+      const start = () => {
+        const event = new Event('selectstart', { bubbles: true, cancelable: true });
+        paragraph.dispatchEvent(event);
+        return !event.defaultPrevented;
+      };
+      const selected = start();
+      // Keys extend from the caret a tap leaves once the finger is up.
+      paragraph.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      expect(start()).toBe(true);
+      cleanup();
+      return selected;
+    };
+    platform.isMobileApp = true;
+    try {
+      expect(await selects({ disableLongPressSelect: true }, 'touch')).toBe(false);
+      expect(await selects({ disableLongPressSelect: true }, 'pen')).toBe(true);
+      expect(await selects({ disableLongPressSelect: false }, 'touch')).toBe(true);
+    } finally {
+      platform.isMobileApp = false;
+    }
+  });
+
+  it('reveals the controls on an edge click while Click to Paginate is off (#9582)', async () => {
+    const dispatchSpy = vi.spyOn(eventDispatcher, 'dispatch');
+    const { container } = await renderVisibleOverlay(vi.fn(), { disableClick: true });
+
+    const contentArea = container.querySelector('.relative.flex') as HTMLDivElement;
+    mockContentRect(contentArea);
+    dispatchSpy.mockClear();
+
+    fireEvent.click(contentArea, { clientX: 280, clientY: 150 });
+
+    expect(dispatchSpy.mock.calls.map(([name]) => name)).toEqual(['paragraph-show-controls']);
+  });
+
+  it.each([
+    ['turns the paragraph', false, ['paragraph-next']],
+    ['does nothing while Swipe to Paginate is off (#9582)', true, []],
+  ])('on a swipe, %s', async (_name, disableSwipe, events) => {
+    const dispatchSpy = vi.spyOn(eventDispatcher, 'dispatch');
+    const { container } = await renderVisibleOverlay(vi.fn(), { disableSwipe });
+    const dialog = container.querySelector('[role="dialog"]') as HTMLDivElement;
+    dispatchSpy.mockClear();
+
+    fireEvent.touchStart(dialog, { touches: [{ clientX: 200, clientY: 100 }] });
+    fireEvent.touchMove(document, { touches: [{ clientX: 100, clientY: 100 }] });
+    fireEvent.touchEnd(document);
+
+    expect(dispatchSpy.mock.calls.map(([name]) => name)).toEqual(events);
+  });
+
   it('still exits on a double-tap of the paragraph', async () => {
     const onClose = vi.fn();
     const { container } = await renderVisibleOverlay(onClose);
@@ -506,6 +741,37 @@ describe('paragraph mode', () => {
     expect(dialog.className).toContain('bg-base-100');
     expect(dialog.getAttribute('style') ?? '').not.toContain('blur');
     expect(dialog.getAttribute('style') ?? '').not.toContain('background');
+  });
+
+  it('stays modal to the book but is not reader controls for the volume keys (#7227)', async () => {
+    const { container } = await renderVisibleOverlay(vi.fn());
+    expect(getDialog(container)).not.toBeNull();
+
+    // Keys typed in the book behind it still must not turn the page.
+    expect(hasReaderModal()).toBe(true);
+    // The volume keys step through its paragraphs instead of the system volume.
+    expect(hasReaderControlsOverlay()).toBe(false);
+  });
+
+  it('steps paragraphs on Up/Down typed in the book behind it, and takes focus back (#8263)', async () => {
+    const dispatchSpy = vi.spyOn(eventDispatcher, 'dispatch');
+    const { container, overlayBookKey } = await renderVisibleOverlay(vi.fn());
+    // Focus slipped into the book: keys arrive through the book's own handler.
+    const book = document.createElement('div');
+    book.tabIndex = -1;
+    document.body.appendChild(book);
+    book.focus();
+    dispatchSpy.mockClear();
+
+    const down = new KeyboardEvent('keydown', { key: 'ArrowDown', cancelable: true });
+    handleKeydown(overlayBookKey, down);
+    expect(dispatchSpy).toHaveBeenCalledWith('paragraph-next', { bookKey: overlayBookKey });
+    expect(down.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(getDialog(container));
+
+    handleKeydown(overlayBookKey, new KeyboardEvent('keydown', { key: 'ArrowUp' }));
+    expect(dispatchSpy).toHaveBeenCalledWith('paragraph-prev', { bookKey: overlayBookKey });
+    book.remove();
   });
 
   it('focuses the dialog when it opens so it receives keys directly (#4717)', async () => {
@@ -554,6 +820,61 @@ describe('paragraph mode', () => {
 
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it('leaves a wheel outside the overlay alone (#7434)', async () => {
+    const dispatchSpy = vi.spyOn(eventDispatcher, 'dispatch');
+    const { container, overlayBookKey } = await renderVisibleOverlay(vi.fn());
+    const dialog = await waitFor(() => getDialog(container));
+    // The dictionary popup is rendered by the annotator, outside the overlay,
+    // like any other UI shown over paragraph mode.
+    const { getByText } = render(
+      <>
+        <Popup width={300}>
+          <p>Popup entry</p>
+        </Popup>
+        <div>Other UI</div>
+      </>,
+    );
+    dispatchSpy.mockClear();
+
+    expect(fireEvent.wheel(getByText('Popup entry'), { deltaY: 100 })).toBe(true);
+    expect(fireEvent.wheel(getByText('Other UI'), { deltaY: 100 })).toBe(true);
+    expect(dispatchSpy).not.toHaveBeenCalledWith('paragraph-next', { bookKey: overlayBookKey });
+
+    expect(fireEvent.wheel(dialog, { deltaY: 100 })).toBe(false);
+    expect(dispatchSpy).toHaveBeenCalledWith('paragraph-next', { bookKey: overlayBookKey });
+  });
+
+  // Chromium turns a touchpad pinch into Ctrl+wheel (#9107).
+  it('stays on the paragraph on a touchpad pinch', async () => {
+    const dispatchSpy = vi.spyOn(eventDispatcher, 'dispatch');
+    const { container, overlayBookKey } = await renderVisibleOverlay(vi.fn());
+    const dialog = await waitFor(() => getDialog(container));
+    dispatchSpy.mockClear();
+
+    expect(fireEvent.wheel(dialog, { deltaY: 4, ctrlKey: true })).toBe(false);
+    expect(dispatchSpy).not.toHaveBeenCalledWith('paragraph-next', { bookKey: overlayBookKey });
+  });
+
+  it('still changes paragraphs on a wheel over a paragraph taller than its frame (#7434)', async () => {
+    const dispatchSpy = vi.spyOn(eventDispatcher, 'dispatch');
+    const { container, overlayBookKey } = await renderVisibleOverlay(vi.fn());
+    const paragraphContent = await waitFor(() => {
+      const node = container.querySelector('.paragraph-content') as HTMLDivElement | null;
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    dispatchSpy.mockClear();
+
+    // A long paragraph overflows its `overflow-auto` frame inside the overlay.
+    const frame = paragraphContent.parentElement as HTMLDivElement;
+    frame.style.overflowY = 'auto';
+    Object.defineProperty(frame, 'scrollHeight', { value: 700 });
+    Object.defineProperty(frame, 'clientHeight', { value: 600 });
+
+    expect(fireEvent.wheel(paragraphContent, { deltaY: 100 })).toBe(false);
+    expect(dispatchSpy).toHaveBeenCalledWith('paragraph-next', { bookKey: overlayBookKey });
+  });
 });
 
 describe('paragraph mode display settings (#5246)', () => {
@@ -573,10 +894,14 @@ describe('paragraph mode display settings (#5246)', () => {
     defaultFontSize: 20,
     lineHeight: 1.6,
     fontWeight: 400,
+    textThickness: 4,
   } as never;
 
-  const renderOverlayWithFonts = async (fontScale?: number) => {
-    const overlayBookKey = 'overlay-book';
+  const renderOverlayWithFonts = async (
+    fontScale?: number,
+    overlayBookKey = 'overlay-book',
+    viewSettings = fontViewSettings,
+  ) => {
     const doc = createDoc('<p>你好，世界</p>');
     const range = doc.createRange();
     range.selectNodeContents(doc.querySelector('p')!);
@@ -584,7 +909,7 @@ describe('paragraph mode display settings (#5246)', () => {
     const { container } = render(
       <ParagraphOverlay
         bookKey={overlayBookKey}
-        viewSettings={fontViewSettings}
+        viewSettings={viewSettings}
         fontScale={fontScale}
       />,
     );
@@ -622,6 +947,19 @@ describe('paragraph mode display settings (#5246)', () => {
     // grows with the text instead of squeezing bigger text into the same box.
     const frame = paragraphContent.parentElement as HTMLDivElement;
     expect(frame.style.fontSize).toBe('30px');
+  });
+
+  it('draws the paragraph with the Extra Thickness of its own book (#9014)', async () => {
+    const thick = await renderOverlayWithFonts();
+    const plain = await renderOverlayWithFonts(undefined, 'other-book', {
+      ...(fontViewSettings as object),
+      textThickness: 0,
+    } as never);
+
+    const strokeWidth = (element: Element) =>
+      getComputedStyle(element).getPropertyValue('-webkit-text-stroke-width');
+    expect(strokeWidth(thick)).toBe('0.02em');
+    expect(strokeWidth(plain)).toBe('');
   });
 });
 

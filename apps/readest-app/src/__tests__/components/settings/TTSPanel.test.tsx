@@ -1,6 +1,9 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ViewSettings } from '@/types/book';
+import type { CustomTTSService } from '@/types/customTTS';
+import type { EnvConfigType } from '@/services/environment';
 
 const state = vi.hoisted(() => ({
   uiLocale: 'ja',
@@ -11,10 +14,28 @@ const state = vi.hoisted(() => ({
     ttsHighlightOptions: { style: 'highlight', color: '#808080' },
     ttsSkipInlineAnnotations: false,
   } as unknown as ViewSettings,
+  token: null as string | null,
+  user: null as { id: string } | null,
+  push: vi.fn(),
+  isDesktop: false,
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  Channel: class {},
+  invoke: async () => ({ supported: true, installed: false, size: 90_000_000 }),
+}));
+
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ token: state.token, user: state.user }),
+}));
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: state.push }),
 }));
 
 vi.mock('@/hooks/useTranslation', () => ({
-  useTranslation: () => (value: string) => value,
+  useTranslation: () => (value: string, opts?: Record<string, unknown>) =>
+    opts ? value.replace(/{{(\w+)}}/g, (_m, k) => String(opts[k])) : value,
 }));
 
 vi.mock('@/utils/misc', async (importOriginal) => ({
@@ -23,23 +44,26 @@ vi.mock('@/utils/misc', async (importOriginal) => ({
 }));
 
 vi.mock('@/context/EnvContext', () => ({
-  useEnv: () => ({ envConfig: {} }),
+  useEnv: () => ({ envConfig: {}, appService: { isDesktopApp: state.isDesktop } }),
 }));
 
 vi.mock('@/store/readerStore', () => ({
   useReaderStore: () => ({ getViewSettings: () => state.viewSettings }),
 }));
 
-vi.mock('@/store/settingsStore', () => ({
-  useSettingsStore: () => ({
+vi.mock('@/store/settingsStore', () => {
+  const store = {
     settings: {
       globalViewSettings: state.viewSettings,
       globalReadSettings: { customTtsHighlightColors: [] },
     },
-    setSettings: vi.fn(),
+    setSettings: vi.fn((settings: typeof store.settings) => {
+      store.settings = settings;
+    }),
     saveSettings: vi.fn(),
-  }),
-}));
+  };
+  return { useSettingsStore: Object.assign(() => store, { getState: () => store }) };
+});
 
 vi.mock('@/hooks/useResetSettings', () => ({
   useResetViewSettings: () => vi.fn(),
@@ -50,16 +74,216 @@ vi.mock('@/helpers/settings', () => ({
 }));
 
 vi.mock('@/services/tts/providers/bookCacheStore', () => ({
-  getTTSCacheConfig: () => ({ enabled: false, syncEnabled: false, budgetMB: 200 }),
+  getTTSCacheConfig: () => ({ enabled: false, budgetMB: 200 }),
   setTTSCacheConfig: vi.fn(),
 }));
 
 vi.mock('@/components/settings/theme/TTSHighlightStyleEditor', () => ({
-  default: () => null,
+  default: (p: {
+    onCustomColorsChange: (c: string[]) => void;
+    hideTextAhead?: boolean;
+    onHideTextAheadChange?: (h: boolean) => void;
+  }) => (
+    <>
+      <button onClick={() => p.onCustomColorsChange(['#123456'])}>Add TTS color</button>
+      <button onClick={() => p.onHideTextAheadChange?.(!p.hideTextAhead)}>Toggle ahead</button>
+    </>
+  ),
+}));
+
+const ARIA = { id: 'en-US-AriaNeural', name: 'Aria', lang: 'en-US', gender: 'female' as const };
+const HEART = { id: 'kokoro:af_heart', name: 'Heart', lang: 'en-US', tier: 'plus' as const };
+const ETHAN = {
+  id: 'omnivoice:ethan',
+  name: 'Ethan',
+  lang: 'en-US',
+  tier: 'pro' as const,
+  disabled: true,
+};
+vi.mock('@/services/tts/voiceLibrary', () => ({
+  loadVoiceLibrary: async ({ customServices }: { customServices: () => CustomTTSService[] }) => {
+    // Asked for their voices once, when the library loads.
+    const services = customServices();
+    return {
+      languages: ['en', 'fr'],
+      getVoices: async (lang: string) =>
+        lang === 'en'
+          ? [
+              ...services.map(({ id, name }) => ({
+                id,
+                name,
+                engine: 'custom-tts',
+                voices: [{ id: `${id}:voice`, name: `${name} voice`, lang: 'en-US' }],
+              })),
+              {
+                id: 'readest-tts',
+                name: 'Readest Voice',
+                engine: 'readest-tts',
+                voices: [HEART, ETHAN],
+              },
+              { id: 'edge-tts', name: 'Edge TTS', engine: 'edge-tts', voices: [ARIA] },
+            ]
+          : [],
+    };
+  },
+}));
+
+vi.mock('@/services/tts/voicePreview', () => ({
+  canPreviewEngine: () => true,
+  primeVoicePreview: vi.fn(),
+  suspendReadingForPreview: vi.fn().mockResolvedValue(false),
+  playVoicePreview: vi.fn().mockResolvedValue(undefined),
+  READEST_TTS_ENGINE: 'readest-tts',
 }));
 
 import { saveViewSettings } from '@/helpers/settings';
+import { playVoicePreview } from '@/services/tts/voicePreview';
+import { useSettingsStore } from '@/store/settingsStore';
+import { ensureCustomTTSServicesLoaded, useCustomTTSStore } from '@/store/customTTSStore';
+import { TTSUtils } from '@/services/tts/TTSUtils';
 import TTSPanel from '@/components/settings/TTSPanel';
+
+describe('TTSPanel voice library row', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    state.uiLocale = 'en-US';
+  });
+
+  afterEach(cleanup);
+
+  it("names the language's default voice, else says it is automatic", async () => {
+    const { unmount } = render(<TTSPanel bookKey='' onRegisterReset={vi.fn()} />);
+    expect(await screen.findByText('English · Automatic')).toBeTruthy();
+    unmount();
+    TTSUtils.setDefaultVoice('edge-tts', 'en', ARIA.id);
+    render(<TTSPanel bookKey='' onRegisterReset={vi.fn()} />);
+    expect(await screen.findByText('English · Aria')).toBeTruthy();
+  });
+
+  it('opens the voice library, whose pick names the new default on return', async () => {
+    render(<TTSPanel bookKey='' onRegisterReset={vi.fn()} />);
+    fireEvent.click(await screen.findByText('Voice Library'));
+    fireEvent.click(await screen.findByText('Aria'));
+    expect(TTSUtils.getDefaultVoice('en')).toEqual({ engine: 'edge-tts', voiceId: ARIA.id });
+    fireEvent.click(screen.getByText('TTS'));
+    expect(await screen.findByText('English · Aria')).toBeTruthy();
+  });
+});
+
+describe('TTSPanel sign-in round trip from the voice library', () => {
+  // Leaving for /auth or /user unmounts Settings; coming back mounts it afresh.
+  const mount = () => render(<TTSPanel bookKey='' onRegisterReset={vi.fn()} />);
+  const openVoiceLibrary = async () => {
+    const view = mount();
+    fireEvent.click(await screen.findByText('Voice Library'));
+    await screen.findByText('Ethan');
+    return view;
+  };
+  const expectVoiceLibrary = () =>
+    waitFor(() =>
+      expect(screen.queryByLabelText('Language'), 'reopens on the voice library').not.toBeNull(),
+    );
+  const expectPanel = async () => {
+    expect(await screen.findByText('Custom TTS Services')).toBeTruthy();
+    expect(screen.queryByLabelText('Language'), 'opens on the TTS panel').toBeNull();
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    state.uiLocale = 'en-US';
+    state.user = null;
+    state.isDesktop = false;
+    state.push.mockReset();
+    vi.mocked(playVoicePreview).mockClear();
+  });
+
+  afterEach(cleanup);
+
+  it('offers the on-device voices where voices are chosen, and only there', async () => {
+    state.isDesktop = true;
+    await openVoiceLibrary();
+    expect(await screen.findByText('On-Device Voices')).toBeTruthy();
+    fireEvent.click(screen.getByText('TTS'));
+    await expectPanel();
+    expect(screen.queryByText('On-Device Voices')).toBeNull();
+  });
+
+  it('lists the voices of a custom service that changed while the panel is open (#9881)', async () => {
+    render(<TTSPanel bookKey='' onRegisterReset={vi.fn()} />);
+    await screen.findByText('English · Automatic');
+    // As the page of the custom services does when it opens.
+    act(() => ensureCustomTTSServicesLoaded({} as EnvConfigType));
+    const { addService, removeService } = useCustomTTSStore.getState();
+    const input = { name: 'My TTS', baseUrl: 'https://tts.example/v1', model: 'tts-1' };
+    let id = '';
+    act(() => void ({ id } = addService(input)));
+    fireEvent.click(screen.getByText('Voice Library'));
+    expect(await screen.findByText('My TTS voice')).toBeTruthy();
+
+    act(() => removeService(id));
+    await waitFor(() => expect(screen.queryByText('My TTS voice')).toBeNull());
+  });
+
+  it('a locked voice leaves for sign-in; coming back reopens the voice library, once', async () => {
+    const { unmount } = await openVoiceLibrary();
+    fireEvent.click(screen.getByText('Ethan'));
+    expect(state.push).toHaveBeenCalledWith(expect.stringMatching(/^\/auth/));
+    unmount();
+
+    const back = mount();
+    await expectVoiceLibrary();
+    back.unmount();
+
+    // A later open of Settings starts on the panel again.
+    mount();
+    await expectPanel();
+  });
+
+  it('a Readest Voice preview signed out comes back to the voice library too', async () => {
+    const { unmount } = await openVoiceLibrary();
+    fireEvent.click(screen.getByLabelText('Preview Heart'));
+    expect(state.push).toHaveBeenCalledWith(expect.stringMatching(/^\/auth/));
+    unmount();
+
+    mount();
+    await expectVoiceLibrary();
+  });
+
+  it('coming back shows the engine that was on show, for that visit only', async () => {
+    const { unmount } = await openVoiceLibrary();
+    const select = screen.getByLabelText('Voice Engine') as HTMLSelectElement;
+    const readest = [...select.options].find((o) => o.text === 'Readest Voice')!;
+    fireEvent.change(select, { target: { value: readest.value } });
+    fireEvent.click(screen.getByText('Ethan'));
+    unmount();
+
+    mount();
+    await expectVoiceLibrary();
+    await screen.findByText('Ethan');
+    const restored = screen.getByLabelText('Voice Engine') as HTMLSelectElement;
+    expect(restored.selectedOptions[0]!.text).toBe('Readest Voice');
+    expect(screen.queryByText('Aria')).toBeNull();
+
+    // Back ends that visit: the next one starts on every engine again.
+    fireEvent.click(screen.getByText('TTS'));
+    fireEvent.click(await screen.findByText('Voice Library'));
+    await screen.findByText('Ethan');
+    const reopened = screen.getByLabelText('Voice Engine') as HTMLSelectElement;
+    expect(reopened.selectedOptions[0]!.text, 'reopens on All').toBe('All');
+  });
+
+  it('a preview that plays stays on the page, so a later open starts on the panel', async () => {
+    state.user = { id: 'u' };
+    const { unmount } = await openVoiceLibrary();
+    fireEvent.click(screen.getByLabelText('Preview Aria'));
+    await waitFor(() => expect(playVoicePreview).toHaveBeenCalled());
+    expect(state.push).not.toHaveBeenCalled();
+    unmount();
+
+    mount();
+    await expectPanel();
+  });
+});
 
 describe('TTSPanel inline reading annotations', () => {
   beforeEach(() => {
@@ -104,5 +328,112 @@ describe('TTSPanel inline reading annotations', () => {
     render(<TTSPanel bookKey='book-1' onRegisterReset={vi.fn()} />);
 
     expect(screen.queryByText('Skip Parenthetical Readings')).toBeNull();
+  });
+});
+
+const encode = (part: object) => Buffer.from(JSON.stringify(part)).toString('base64url');
+const sessionToken = (claims: object) => `${encode({ alg: 'none' })}.${encode(claims)}.sig`;
+
+const getCustomServicesRow = () =>
+  screen.getByText('Custom TTS Services').closest('button') as HTMLButtonElement;
+
+// Custom TTS services are premium: free and signed-out readers see the row
+// with a Premium badge that routes to the upgrade page or sign-in.
+describe('TTSPanel audio cache', () => {
+  afterEach(cleanup);
+
+  it('has no audio sync switch of its own (Book Data sync covers it)', () => {
+    const { container } = render(<TTSPanel bookKey='book-1' onRegisterReset={vi.fn()} />);
+    expect(container.querySelector("[data-setting-id='settings.tts.audioCache']")).not.toBeNull();
+    expect(container.querySelector("[data-setting-id='settings.tts.audioCacheSync']")).toBeNull();
+  });
+});
+
+describe('TTSPanel custom TTS services premium gate', () => {
+  beforeEach(() => {
+    state.token = null;
+    state.user = null;
+    state.push.mockReset();
+  });
+
+  afterEach(cleanup);
+
+  it('sends a signed-out reader to sign in', () => {
+    render(<TTSPanel bookKey='book-1' onRegisterReset={vi.fn()} />);
+    expect(getCustomServicesRow().textContent).toContain('Premium');
+    fireEvent.click(getCustomServicesRow());
+    expect(state.push).toHaveBeenCalledWith(expect.stringMatching(/^\/auth\?redirect=/));
+  });
+
+  it('sends a free user to the plans page', () => {
+    state.token = sessionToken({ plan: 'free' });
+    state.user = { id: 'u' };
+    render(<TTSPanel bookKey='book-1' onRegisterReset={vi.fn()} />);
+    fireEvent.click(getCustomServicesRow());
+    expect(state.push).toHaveBeenCalledWith(expect.stringMatching(/^\/user\?redirect=/));
+    expect(screen.queryByText('Add TTS Service')).toBeNull();
+  });
+
+  it('opens the services page for Full Customization', () => {
+    state.token = sessionToken({ plan: 'free', customization_purchased: true });
+    state.user = { id: 'u' };
+    render(<TTSPanel bookKey='book-1' onRegisterReset={vi.fn()} />);
+    expect(getCustomServicesRow().textContent).not.toContain('Premium');
+    fireEvent.click(getCustomServicesRow());
+    expect(state.push).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Add TTS Service'));
+    expect(screen.getByLabelText('Base URL')).toBeTruthy();
+  });
+});
+
+describe('TTSPanel custom highlight colors (#7490)', () => {
+  afterEach(cleanup);
+
+  it('hands the store a new settings snapshot so account sync publishes it', () => {
+    const store = useSettingsStore.getState();
+    const previous = store.settings;
+    render(<TTSPanel bookKey='' onRegisterReset={vi.fn()} />);
+    fireEvent.click(screen.getByText('Add TTS color'));
+
+    const next = useSettingsStore.getState().settings;
+    expect(next).not.toBe(previous);
+    expect(next.globalReadSettings.customTtsHighlightColors).toEqual(['#123456']);
+    expect(previous.globalReadSettings.customTtsHighlightColors).toEqual([]);
+    expect(store.saveSettings).toHaveBeenLastCalledWith({}, next);
+  });
+});
+
+describe('TTSPanel hide text ahead (#8715)', () => {
+  afterEach(cleanup);
+
+  it('persists ttsHideTextAhead toggle and resets it to false', () => {
+    let resetFn: (() => void) | undefined;
+    vi.mocked(saveViewSettings).mockClear();
+    render(
+      <TTSPanel
+        bookKey='book-1'
+        onRegisterReset={(fn) => {
+          resetFn = fn;
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByText('Toggle ahead'));
+    expect(saveViewSettings).toHaveBeenCalledWith(
+      {},
+      'book-1',
+      'ttsHideTextAhead',
+      true,
+      false,
+      false,
+    );
+    resetFn?.();
+    expect(saveViewSettings).toHaveBeenCalledWith(
+      {},
+      'book-1',
+      'ttsHideTextAhead',
+      false,
+      false,
+      false,
+    );
   });
 });

@@ -3,11 +3,12 @@ local UIManager = require("ui/uimanager")
 local InfoMessage = require("ui/widget/infomessage")
 local ButtonDialog = require("ui/widget/buttondialog")
 local syncbooks = require("library.syncbooks")
+local SyncError = require("readest_syncerror")
 local _ = require("readest_i18n")
 local T = require("ffi/util").template
 
 local M = {}
-local active, dialog
+local active, dialog, choosing
 
 local function hide()
     if dialog then
@@ -63,6 +64,7 @@ local function finish(job)
         text = T(_("Download cancelled. %1 of %2 downloaded."), job.done, #job.books)
     elseif job.failed > 0 then
         text = T(_("Downloaded %1 of %2 (skipped %3)."), job.done, #job.books, job.failed)
+        if job.last_error then text = text .. "\n" .. job.last_error end
     else
         text = T(_("Downloaded %1 of %2."), job.done, #job.books)
     end
@@ -97,7 +99,7 @@ local function next_book(job)
             job.bytes = bytes
             update()
         end,
-    }, function(success, path)
+    }, function(success, path, status)
         job.cancel_transfer = nil
         if success then
             -- Account switching can close the Library's original connection.
@@ -118,6 +120,7 @@ local function next_book(job)
             if job.opts.on_book then job.opts.on_book() end
         elseif not job.cancelled then
             job.failed = job.failed + 1
+            job.last_error = SyncError.reason(path, status)
         end
         job.index = job.index + 1
         -- Even immediate authentication failures yield between queued books.
@@ -125,17 +128,51 @@ local function next_book(job)
     end)
 end
 
-function M.start(books, opts)
-    local download_dir = opts.settings.library_download_dir
+-- `download_dir` is passed back in once the folder picker has answered.
+function M.start(books, opts, download_dir)
+    if #books == 0 then
+        UIManager:show(InfoMessage:new{ text = _("No books to download."), timeout = 3 })
+        return
+    end
+    local settings = opts.settings
+    local saved_dir = settings.library_download_dir
         or G_reader_settings:readSetting("home_dir")
-    if not download_dir or download_dir == "" then
-        UIManager:show(InfoMessage:new{
-            text = _("Set Home folder in File Manager first to enable downloads."), timeout = 3,
+    if saved_dir == "" then saved_dir = nil end
+    -- A running queue keeps its folder, so a batch is asked about once.
+    if settings.library_ask_download_folder and not download_dir and not active then
+        -- A download requested while the picker is open (Download All
+        -- queues the book once its cover arrives) goes with that choice.
+        if choosing then
+            for _, book in ipairs(books) do choosing[#choosing + 1] = book end
+            return
+        end
+        local chosen = {}
+        for _, book in ipairs(books) do chosen[#chosen + 1] = book end
+        choosing = chosen
+        local PathChooser = require("ui/widget/pathchooser")
+        UIManager:show(PathChooser:new{
+            title = _("Pick a folder for downloaded books"),
+            path = settings.library_last_download_dir or saved_dir
+                or require("datastorage"):getDataDir(),
+            select_directory = true,
+            select_file = false,
+            onConfirm = function(path)
+                choosing = nil
+                settings.library_last_download_dir = path
+                G_reader_settings:saveSetting("readest_sync", settings)
+                M.start(chosen, opts, path)
+            end,
+            close_callback = function()
+                if choosing == chosen then choosing = nil end
+            end,
         })
         return
     end
-    if #books == 0 then
-        UIManager:show(InfoMessage:new{ text = _("No books to download."), timeout = 3 })
+    download_dir = download_dir or (active and active.download_dir) or saved_dir
+    if not download_dir then
+        UIManager:show(InfoMessage:new{
+            text = _("Set Home folder in File Manager first to enable downloads."), timeout = 3,
+        })
         return
     end
     if active and (active.user_id ~= opts.settings.user_id or active.cancelled) then

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { DELETE, GET, PATCH, POST } from '@/app/api/notion/[...path]/route';
@@ -221,6 +222,9 @@ describe('Notion proxy', () => {
           params(['blocks', 'block-id', 'children']),
         )
       ).status,
+    ).toBe(200);
+    expect(
+      (await PATCH(send('blocks/block-id', 'PATCH'), params(['blocks', 'block-id']))).status,
     ).toBe(200);
     expect(
       (await DELETE(send('blocks/block-id', 'DELETE'), params(['blocks', 'block-id']))).status,

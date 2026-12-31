@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { TTSController } from '@/services/tts/TTSController';
 import { TTSClient, TTSMessageEvent } from '@/services/tts/TTSClient';
@@ -41,6 +42,9 @@ vi.mock('@/services/tts/WebSpeechClient', () => ({
   }),
 }));
 vi.mock('@/services/tts/EdgeTTSClient', () => ({
+  // constants.ts imports this named const from the same module; the mock
+  // factory replaces the whole module, so it must re-export it too.
+  DEFAULT_SENTENCE_GAP_SEC: 0.15,
   EdgeTTSClient: vi.fn().mockImplementation(function (this: Record<string, unknown>) {
     Object.assign(this, makeMockClient('edge-tts'));
   }),
@@ -144,6 +148,22 @@ describe('TTSController lifecycle', () => {
     expect(mockTtsInstances[0]!.next).toHaveBeenCalled();
   });
 
+  test('a replaced controller shutting down leaves the new one its view', async () => {
+    const replacement = new TTSController(null, view);
+    await replacement.init();
+    await replacement.initViewTTS(0);
+    const owned = view.tts;
+    expect(owned).not.toBeNull();
+    const overlayer = view.renderer.getContents()[0]!.overlayer as unknown as {
+      remove: ReturnType<typeof vi.fn>;
+    };
+    overlayer.remove.mockClear();
+    // The first (superseded) controller is torn down after the new one took over.
+    await controller.shutdown();
+    expect(view.tts).toBe(owned);
+    expect(overlayer.remove).not.toHaveBeenCalled();
+  });
+
   test('state changes dispatch tts-state-change once per actual change, on a microtask', async () => {
     const events: string[] = [];
     controller.addEventListener('tts-state-change', (e) => {
@@ -191,6 +211,22 @@ describe('TTSController lifecycle', () => {
     expect(ended).toHaveBeenCalledTimes(1);
     expect((ended.mock.calls[0]![0] as CustomEvent).detail.reason).toBe('ended');
     expect(controller.terminated).toBe(true);
+  });
+
+  test('a voice that fails ends the session with the reason it gave', async () => {
+    const ended = vi.fn();
+    controller.addEventListener('tts-session-ended', ended);
+    (controller.ttsClient.speak as ReturnType<typeof vi.fn>).mockImplementation(
+      async function* (): AsyncIterable<TTSMessageEvent> {
+        yield { code: 'error', message: 'DAILY_QUOTA_EXCEEDED' };
+      },
+    );
+    await controller.speak('<speak>text</speak>');
+    await vi.waitFor(() => expect(ended).toHaveBeenCalledTimes(1));
+    expect((ended.mock.calls[0]![0] as CustomEvent).detail).toEqual({
+      reason: 'error',
+      message: 'DAILY_QUOTA_EXCEEDED',
+    });
   });
 
   test('a new speak resets terminated', async () => {

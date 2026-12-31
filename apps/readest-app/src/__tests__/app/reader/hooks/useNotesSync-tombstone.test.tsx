@@ -1,3 +1,5 @@
+// @vitest-environment happy-dom
+import { bookDataStoreHooks } from '@/__tests__/helpers/book-data-store-mock';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { cleanup, renderHook, waitFor } from '@testing-library/react';
 import type { BookNote } from '@/types/book';
@@ -44,7 +46,7 @@ const h = vi.hoisted(() => {
     syncNotesMock: vi.fn(async () => {}),
     removeGlobalOverlaysMock: vi.fn(),
     view: {
-      renderer: { getContents: () => [], primaryIndex: 0 },
+      renderer: { getContents: () => [{ index: 0 }], primaryIndex: 0 },
       addAnnotation: vi.fn(),
     },
   };
@@ -59,16 +61,19 @@ vi.mock('@/hooks/useSync', () => ({
     syncedNotes: h.state.syncedNotes,
     syncNotes: h.syncNotesMock,
     lastSyncedAtNotes: 2000,
+    useSyncInited: true,
   }),
 }));
 
 vi.mock('@/store/bookDataStore', () => ({
-  useBookDataStore: h.makeStore({
-    getConfig: () => h.state.config,
-    setConfig: h.setConfigMock,
-    // No sections: an xpointer-only note cannot be converted to a cfi.
-    getBookData: () => ({ book: h.book, bookDoc: { sections: [] } }),
-  }),
+  ...bookDataStoreHooks(
+    h.makeStore({
+      getConfig: () => h.state.config,
+      setConfig: h.setConfigMock,
+      // No sections: an xpointer-only note cannot be converted to a cfi.
+      getBookData: () => ({ book: h.book, bookDoc: { sections: [] } }),
+    }),
+  ),
 }));
 
 vi.mock('@/store/readerStore', () => ({
@@ -91,6 +96,8 @@ vi.mock('@/utils/xcfi', () => ({
 vi.mock('@/app/reader/utils/globalAnnotations', () => ({
   removeGlobalAnnotationOverlays: h.removeGlobalOverlaysMock,
 }));
+
+vi.mock('@/app/reader/hooks/useWindowActiveChanged', () => ({ useWindowActiveChanged: () => {} }));
 
 import { useNotesSync } from '@/app/reader/hooks/useNotesSync';
 

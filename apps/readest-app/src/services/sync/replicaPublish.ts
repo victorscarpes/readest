@@ -3,7 +3,9 @@ import { getUserID } from '@/utils/access';
 import { getReplicaAdapter } from './replicaRegistry';
 import { getReplicaSync } from './replicaSync';
 import { encryptPackedFields } from './replicaCryptoMiddleware';
+import { ORIGIN_CHANGED, secretsOriginOf } from './secretsAddress';
 import { isCredentialsSyncEnabled, isSyncCategoryEnabled } from './syncCategories';
+import { isCipherEnvelope } from '@/types/replica';
 import type { FieldsObject, Hlc, ReplicaRow } from '@/types/replica';
 
 /**
@@ -11,6 +13,13 @@ import type { FieldsObject, Hlc, ReplicaRow } from '@/types/replica';
  * Each field gets a fresh HLC stamp; updated_at_ts is the max of all
  * field stamps. The row is queued via replicaSyncManager.markDirty
  * (5s debounced push, immediate flush on visibilitychange / online).
+ *
+ * `clearedFields` names encrypted fields to ship as empty values whatever
+ * the credentials toggle or the session lock say: an empty value carries
+ * no secret, and it is how an explicit Forget clears the cloud copy (#7799).
+ *
+ * `previous` is the record before an edit, to tell when its secrets now go to
+ * another address (see `ReplicaAdapter.secretsAddress`).
  *
  * No-op when:
  *   - replica sync is not initialized (e.g., user signed out)
@@ -22,6 +31,8 @@ export const publishReplicaUpsert = async <T>(
   record: T,
   contentId: string,
   reincarnation?: string,
+  clearedFields: readonly string[] = [],
+  previous?: T,
 ): Promise<void> => {
   if (!isSyncCategoryEnabled(kind)) return;
   const ctx = getReplicaSync();
@@ -50,9 +61,18 @@ export const publishReplicaUpsert = async <T>(
   // Encrypts the remaining encryptedFields in place. Locked session →
   // those fields are dropped from the push (sync without creds).
   await encryptPackedFields(packed, adapter.encryptedFields);
+  for (const field of clearedFields) packed[field] = '';
+  const entries = Object.entries(packed);
+  if (adapter.secretsAddress) {
+    const origin = secretsOriginOf(packed[adapter.secretsAddress]);
+    for (const [, value] of entries) if (isCipherEnvelope(value)) value.o = origin;
+    const before = previous && adapter.pack(previous)[adapter.secretsAddress];
+    // First, so its stamp is older than those of the secrets sent with it.
+    if (previous && secretsOriginOf(before) !== origin) entries.unshift([ORIGIN_CHANGED, origin]);
+  }
   let fields: FieldsObject = {};
   let maxFieldHlc: Hlc | null = null;
-  for (const [key, value] of Object.entries(packed)) {
+  for (const [key, value] of entries) {
     const t = ctx.hlc.next();
     fields = setField(fields, key, value, t, ctx.deviceId);
     maxFieldHlc = hlcMax(maxFieldHlc, t);

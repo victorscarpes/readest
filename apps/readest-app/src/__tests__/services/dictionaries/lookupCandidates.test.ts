@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 
 import { buildLookupCandidates } from '@/services/dictionaries/lookupCandidates';
@@ -11,6 +12,28 @@ describe('buildLookupCandidates', () => {
     // Non-inflecting words keep this focused on trimming + case folding.
     expect(buildLookupCandidates('world ')).toEqual(['world', 'World', 'WORLD']);
     expect(buildLookupCandidates('  planet  ')).toEqual(['planet', 'Planet', 'PLANET']);
+  });
+
+  it.each([
+    ['voit,', 'voit'],
+    ['«Maison»', 'Maison'],
+    ['(“l’eau”).', 'l’eau'],
+    ['—peut-être…', 'peut-être'],
+    ['「図書館」。', '図書館'],
+  ])('looks up %s without the punctuation around it, right after itself', (selection, word) => {
+    expect(buildLookupCandidates(selection, 'fr').slice(0, 2)).toEqual([selection, word]);
+  });
+
+  it('keeps a word that ends with punctuation of its own first', () => {
+    expect(buildLookupCandidates('etc.', 'fr')).toEqual([
+      'etc.',
+      'etc',
+      'Etc',
+      'ETC',
+      'Etc.',
+      'ETC.',
+    ]);
+    expect(buildLookupCandidates('…')).toEqual(['…']);
   });
 
   it('offers a lowercase variant for a sentence-initial capitalized word', () => {

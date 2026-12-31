@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
 
@@ -101,5 +102,29 @@ describe('useEinkRefreshSupported', () => {
     expect(result.current).toBe(false);
     // One initial probe plus the bounded retries, then it stops.
     expect(s.probeCount).toBe(4);
+  });
+
+  // The command palette is mounted for as long as the app runs.
+  test('asks only while enabled, and again the next time after giving up', async () => {
+    s.inconclusiveProbes = 4;
+    s.finalValue = true;
+    const { result, rerender } = renderHook(
+      (enabled: boolean) => useEinkRefreshSupported(enabled),
+      {
+        initialProps: false,
+      },
+    );
+    await flush();
+    expect(s.probeCount).toBe(0);
+    rerender(true);
+    await flush();
+    await tick();
+    await tick();
+    await tick();
+    expect(result.current).toBe(false);
+    rerender(false);
+    rerender(true);
+    await flush();
+    expect(result.current).toBe(true);
   });
 });

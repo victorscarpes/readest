@@ -1,9 +1,11 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { useTTSDownloadStore } from '@/store/ttsDownloadStore';
 import { TTSDownloadManager } from '@/services/tts/ttsDownloadManager';
 import type { TTSController } from '@/services/tts/TTSController';
 import type { DownloadChapter } from '@/services/tts/downloadChapters';
 import type { SectionDownloadProgress } from '@/services/tts/TTSDownloader';
+import { SpeechSynthesisFatalError } from '@/services/tts/providers/types';
 
 const QUEUE_KEY = 'readest_tts_download_queue';
 
@@ -94,6 +96,69 @@ describe('TTSDownloadManager', () => {
     expect(completeDownloadSections.mock.calls).toEqual([[[0, 1]], [[2]]]);
   });
 
+  test('keeps library chapters running after dismissal and closes the book once idle', async () => {
+    const manager = new TTSDownloadManager();
+    const { controller, downloader } = makeController();
+    const close = vi.fn(async () => {});
+    const open = vi.fn(async () => ({
+      controller,
+      close,
+      speaker: {
+        provider: 'Edge TTS',
+        voice: { id: 'en-US-AriaNeural', name: 'Aria', lang: 'en-US' },
+      },
+    }));
+    const dialog = await manager.openLibraryBook('alice', open);
+    const reader = makeController();
+    manager.queueAll(
+      'alice',
+      [chapter('OPS/title.xml', 1, 2), chapter('OPS/about.xml', 2, 3)],
+      controller,
+    );
+    manager.attachController('alice', () => reader.controller);
+    dialog.release();
+    const reopened = await manager.openLibraryBook('alice', open);
+    expect(open).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(downloader.download).toHaveBeenCalledTimes(2));
+    expect(reader.downloader.download).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    reopened.release();
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+  });
+
+  test('purge blocks new chapters and waits for the library to close its files', async () => {
+    const manager = new TTSDownloadManager();
+    const { controller, downloader } = makeController();
+    const reading = Promise.withResolvers<void>();
+    const closing = Promise.withResolvers<void>();
+    downloader.download.mockImplementationOnce(() => reading.promise);
+    const close = vi.fn(() => closing.promise);
+    const dialog = await manager.openLibraryBook('alice', async () => ({
+      controller,
+      close,
+      speaker: {
+        provider: 'Edge TTS',
+        voice: { id: 'en-US-AriaNeural', name: 'Aria', lang: 'en-US' },
+      },
+    }));
+    manager.queueChapter('alice', chapter('OPS/title.xml', 1, 2));
+    dialog.release();
+    await vi.waitFor(() => expect(downloader.download).toHaveBeenCalled());
+    const removed = vi.fn();
+    const removal = manager.purgeBook('alice', removed);
+    await vi.waitFor(() =>
+      expect(useTTSDownloadStore.getState().itemsForBook('alice')).toHaveLength(0),
+    );
+    manager.queueChapter('alice', chapter('OPS/about.xml', 2, 3), controller);
+    reading.resolve();
+    expect(useTTSDownloadStore.getState().itemsForBook('alice')).toHaveLength(0);
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(removed).not.toHaveBeenCalled();
+    closing.resolve();
+    await removal;
+    expect(removed).toHaveBeenCalledTimes(1);
+  });
+
   test('a chapter already pending or active is not queued twice', async () => {
     const { downloader, controller } = makeController();
     const manager = new TTSDownloadManager();
@@ -117,12 +182,213 @@ describe('TTSDownloadManager', () => {
     expect(downloader.download.mock.calls[1]![0]).toEqual([0]);
   });
 
+  test('retries a failed chapter 3 times, waiting longer each time, then shows it failed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { downloader, controller } = makeController();
+      downloader.download.mockRejectedValue(new Error('offline'));
+      const manager = new TTSDownloadManager();
+      manager.attachController('book', () => controller);
+      manager.queueChapter('book', chapter('a', 0, 1));
+      const item = () => useTTSDownloadStore.getState().itemForChapter('book', 'a');
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(downloader.download).toHaveBeenCalledTimes(1);
+      expect(item()?.status).toBe('pending');
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(downloader.download).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(downloader.download).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(downloader.download).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(downloader.download).toHaveBeenCalledTimes(4);
+      expect(item()).toMatchObject({ status: 'failed', error: 'offline' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(downloader.download).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a chapter that keeps failing while the app is hidden waits for the app to come back', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    try {
+      const { downloader, controller } = makeController();
+      const succeed = downloader.download.getMockImplementation()!;
+      downloader.download.mockRejectedValue(new Error('offline'));
+      const manager = new TTSDownloadManager();
+      manager.attachController('book', () => controller);
+      manager.queueChapter('book', chapter('a', 0, 1));
+      const item = () => useTTSDownloadStore.getState().itemForChapter('book', 'a');
+
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(downloader.download).toHaveBeenCalledTimes(4);
+      expect(item()?.status).toBe('pending');
+
+      downloader.download.mockImplementation(succeed);
+      visibility.mockReturnValue('visible');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(downloader.download).toHaveBeenCalledTimes(5);
+      await vi.waitFor(() => expect(item()).toBeUndefined());
+    } finally {
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  test('after a relaunch the library opens each book with queued chapters, one at a time', async () => {
+    new TTSDownloadManager().queueChapter('alice', chapter('a', 0, 1));
+    new TTSDownloadManager().queueChapter('hamlet', chapter('h', 0, 1));
+    const events: string[] = [];
+    const books = Object.fromEntries(
+      ['alice', 'hamlet'].map((hash) => [hash, { ...makeController(), hash }]),
+    );
+    const open = vi.fn((hash: string) => async () => {
+      events.push(`open ${hash}`);
+      return {
+        controller: books[hash]!.controller,
+        close: async () => void events.push(`close ${hash}`),
+        speaker: { provider: 'Edge TTS', voice: { id: 'v', name: 'V', lang: 'en' } },
+      };
+    });
+
+    const relaunched = new TTSDownloadManager();
+    relaunched.resumeLibraryDownloads(open);
+    await vi.waitFor(() => expect(events).toContain('close hamlet'));
+    expect(events).toEqual(['open alice', 'close alice', 'open hamlet', 'close hamlet']);
+    expect(books['alice']!.downloader.download).toHaveBeenCalledTimes(1);
+    expect(books['hamlet']!.downloader.download).toHaveBeenCalledTimes(1);
+    expect(useTTSDownloadStore.getState().items).toEqual({});
+  });
+
+  test('the next book runs after a failed open and Retry reopens the failed book', async () => {
+    const manager = new TTSDownloadManager();
+    manager.queueChapter('alice', chapter('a', 0, 1));
+    manager.queueChapter('hamlet', chapter('h', 0, 1));
+    const alice = makeController();
+    const hamlet = makeController();
+    let translated = true;
+    manager.resumeLibraryDownloads((hash) => async () => {
+      if (hash === 'alice' && translated)
+        throw new Error('Translation unavailable for library audio');
+      return {
+        controller: hash === 'alice' ? alice.controller : hamlet.controller,
+        close: async () => {},
+        speaker: { provider: 'Edge TTS', voice: { id: 'v', name: 'V', lang: 'en' } },
+      };
+    });
+    await vi.waitFor(() => expect(hamlet.downloader.download).toHaveBeenCalledTimes(1));
+    expect(useTTSDownloadStore.getState().itemForChapter('alice', 'a')).toMatchObject({
+      status: 'failed',
+      error: 'Translation unavailable for library audio',
+    });
+
+    translated = false;
+    manager.queueChapter('alice', chapter('a', 0, 1));
+    await vi.waitFor(() => expect(alice.downloader.download).toHaveBeenCalledTimes(1));
+    expect(useTTSDownloadStore.getState().items).toEqual({});
+  });
+
+  test('restarting a book after a voice change reruns its active download with the new voice', async () => {
+    const { downloader, controller, packed } = makeController();
+    let release: () => void = () => {};
+    const signals: AbortSignal[] = [];
+    downloader.download
+      .mockImplementationOnce(
+        async (_sections: number[], _onProgress: unknown, signal: AbortSignal) => {
+          signals.push(signal);
+          await new Promise<void>((resolve) => (release = resolve));
+          return { completed: [], skipped: [], synthesized: 0 };
+        },
+      )
+      .mockImplementation(async (sections: number[]) => {
+        for (const section of sections) packed.add(section);
+        return { completed: [...sections], skipped: [], synthesized: 0 };
+      });
+    const manager = new TTSDownloadManager();
+    manager.attachController('book', () => controller);
+    manager.queueChapter('book', chapter('a', 0, 1));
+    await vi.waitFor(() => expect(downloader.download).toHaveBeenCalledTimes(1));
+
+    manager.restartBook('book');
+    // The old run is cancelled (its pending synthesis withdrawn)...
+    expect(signals[0]!.aborted).toBe(true);
+    release();
+    // ...and the chapter runs again, now with the session's current voice.
+    await vi.waitFor(() => expect(downloader.download).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() =>
+      expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')).toBeUndefined(),
+    );
+  });
+
+  test('a voice change while a run reads its cache status reruns it with the new voice', async () => {
+    const { downloader, controller, packed } = makeController();
+    let releaseStatuses: () => void = () => {};
+    const statuses = vi.mocked(controller.getSectionCacheStatuses);
+    statuses.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => (releaseStatuses = resolve));
+      // The old voice already had this section packed.
+      return new Map([[0, { total: 1, recorded: 1, packed: true, pinned: true, active: false }]]);
+    });
+    downloader.download.mockImplementation(async (sections: number[]) => {
+      for (const section of sections) packed.add(section);
+      return { completed: [...sections], skipped: [], synthesized: 0 };
+    });
+    const manager = new TTSDownloadManager();
+    manager.attachController('book', () => controller);
+    manager.queueChapter('book', chapter('a', 0, 1));
+    await vi.waitFor(() => expect(statuses).toHaveBeenCalledTimes(1));
+
+    manager.restartBook('book');
+    releaseStatuses();
+    // The stale status (packed for the old voice) does not end the item: it
+    // runs again with the new voice.
+    await vi.waitFor(() => expect(downloader.download).toHaveBeenCalledTimes(1));
+  });
+
+  test('a failure that would only repeat (quota) is not retried', async () => {
+    const { downloader, controller } = makeController();
+    downloader.download.mockRejectedValue(new SpeechSynthesisFatalError('DAILY_QUOTA_EXCEEDED'));
+    const manager = new TTSDownloadManager();
+    manager.attachController('book', () => controller);
+    manager.queueChapter('book', chapter('a', 0, 1));
+
+    await vi.waitFor(() =>
+      expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')).toMatchObject({
+        status: 'failed',
+        error: 'DAILY_QUOTA_EXCEEDED',
+      }),
+    );
+    expect(downloader.download).toHaveBeenCalledTimes(1);
+  });
+
+  test('cancelling a chapter waiting to retry drops it for good', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { downloader, controller } = makeController();
+      downloader.download.mockRejectedValue(new Error('offline'));
+      const manager = new TTSDownloadManager();
+      manager.attachController('book', () => controller);
+      manager.queueChapter('book', chapter('a', 0, 1));
+      await vi.advanceTimersByTimeAsync(0);
+      manager.cancelItem('book:a');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(downloader.download).toHaveBeenCalledTimes(1);
+      expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('a failed chapter can be retried by queueing it again', async () => {
     const { downloader, controller, packed } = makeController();
     let calls = 0;
     downloader.download.mockImplementation(async (sections: number[]) => {
       calls++;
-      if (calls === 1) throw new Error('offline');
+      if (calls === 1) throw new SpeechSynthesisFatalError('DAILY_QUOTA_EXCEEDED');
       for (const section of sections) packed.add(section);
       return { completed: [...sections], skipped: [], synthesized: 0 };
     });
@@ -284,8 +550,12 @@ describe('TTSDownloadManager', () => {
     manager.attachController('book', () => controller);
     manager.queueChapter('book', chapter('a', 0, 1));
 
+    // The failed run is set to run again.
     await vi.waitFor(() =>
-      expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')?.status).toBe('failed'),
+      expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')).toMatchObject({
+        status: 'pending',
+        retries: 1,
+      }),
     );
     expect(cancelDownloadSections).not.toHaveBeenCalled();
   });
@@ -391,17 +661,22 @@ describe('TTSDownloadManager', () => {
     );
   });
 
-  test('keeps an incomplete resolved download as failed so it can be retried', async () => {
-    const { downloader, controller, cancelDownloadSections } = makeController();
-    downloader.download.mockResolvedValue({ completed: [], skipped: [0], synthesized: 0 });
-    const manager = new TTSDownloadManager();
-    manager.attachController('book', () => controller);
-    manager.queueChapter('book', chapter('a', 0, 1));
+  test('keeps an incomplete resolved download as failed after its retries', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { downloader, controller, cancelDownloadSections } = makeController();
+      downloader.download.mockResolvedValue({ completed: [], skipped: [0], synthesized: 0 });
+      const manager = new TTSDownloadManager();
+      manager.attachController('book', () => controller);
+      manager.queueChapter('book', chapter('a', 0, 1));
 
-    await vi.waitFor(() =>
-      expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')?.status).toBe('failed'),
-    );
-    expect(cancelDownloadSections).toHaveBeenCalledWith([0]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(downloader.download).toHaveBeenCalledTimes(4);
+      expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')?.status).toBe('failed');
+      expect(cancelDownloadSections).toHaveBeenCalledWith([0]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test('repairs a pinned section whose durable pack is missing', async () => {

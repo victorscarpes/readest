@@ -5,6 +5,7 @@ import type { TransformContext } from '@/services/transformers/types';
 // --- Mocks ---
 
 vi.mock('@/utils/style', () => ({
+  addFallbackFonts: (css: string) => css,
   transformStylesheet: vi.fn(
     (_css: string, _vw: number, _vh: number, _vertical: boolean) => 'transformed-css',
   ),
@@ -15,13 +16,20 @@ vi.mock('@/utils/simplecc', () => ({
   runSimpleCC: vi.fn((text: string, _variant: string) => text),
 }));
 
-vi.mock('@/utils/lang', () => ({
-  detectLanguage: vi.fn(() => 'en'),
-  getLanguageInfo: vi.fn(() => ({ direction: 'ltr' })),
-  isSameLang: vi.fn(() => true),
-  isValidLang: vi.fn(() => true),
-  normalizedLangCode: (lang?: string | null) => (lang ? lang.split('-')[0]!.toLowerCase() : ''),
-}));
+vi.mock('@/utils/lang', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/utils/lang')>();
+  return {
+    detectLanguage: vi.fn(() => 'en'),
+    getLanguageInfo: vi.fn(() => ({ direction: 'ltr' })),
+    isValidLang: vi.fn(() => true),
+    normalizedLangCode: (lang?: string | null) => (lang ? lang.split('-')[0]!.toLowerCase() : ''),
+    // These decide which language a section ends up tagged with, so stubbing them
+    // would test the stub rather than the transformer.
+    isCJKLang: original.isCJKLang,
+    isCJKStr: original.isCJKStr,
+    isSameLang: original.isSameLang,
+  };
+});
 
 vi.mock('@/store/settingsStore', () => ({
   useSettingsStore: {
@@ -537,6 +545,34 @@ describe('punctuationTransformer', () => {
       // Hans reverse vertical: "\uFE43" (﹃) -> "\u201C" (")
       expect(result).toBe('\u201C');
     });
+
+    // A selection is taken from the page and turned back with the same
+    // context, so it must come out as the book has it (#8873).
+    describe.each([
+      ['Hans (default)', {}],
+      ['Hant by book language', { primaryLanguage: 'zh-Hant' }],
+      ['Hant by interface language', { userLocale: 'zh-TW' }],
+    ])('round trip with the %s map', (_name, overrides: Partial<TransformContext>) => {
+      test.each([
+        '他說：「外『內』外」。',
+        '他說：<span>「AI」</span>。',
+        '他說：“外‘內’外”。',
+        '「彼は『はい』と言った」',
+      ])('gives back %s', async (text) => {
+        const shown = await punctuationTransformer.transform(
+          makeCtx({ content: text, viewSettings: settings, ...overrides }),
+        );
+        const selected = await punctuationTransformer.transform(
+          makeCtx({
+            content: shown,
+            viewSettings: settings,
+            reversePunctuationTransform: true,
+            ...overrides,
+          }),
+        );
+        expect(selected).toBe(text);
+      });
+    });
   });
 
   describe('combined variant and vertical conversion', () => {
@@ -547,11 +583,11 @@ describe('punctuationTransformer', () => {
     } as ViewSettings;
 
     test('applies variant conversion first, then vertical conversion', async () => {
-      // s2t converts "\u201C" -> "\u300C" (「), then vertical Hans converts "\u300C" -> "\uFE41" (﹁)
+      // s2t converts "\u201C" -> "\u300C" (「), which vertical conversion keeps
       const result = await punctuationTransformer.transform(
         makeCtx({ content: '\u201C', viewSettings: settings }),
       );
-      expect(result).toBe('\uFE41');
+      expect(result).toBe('\u300C');
     });
   });
 
@@ -752,6 +788,68 @@ describe('sanitizerTransformer', () => {
     expect(result).toContain('<!DOCTYPE html');
   });
 
+  test('keeps inline SVG glyph references to the chapter, drops references to other documents', async () => {
+    const html =
+      '<html><head></head><body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">' +
+      '<defs><path id="glyph" d="M1 1h8v8z"/></defs>' +
+      '<use href="#glyph" x="10"/><use xlink:href="#glyph" x="30"/>' +
+      '<use href="https://example.invalid/glyphs.svg#glyph" x="50"/>' +
+      '<use href="#glyph" xlink:href="glyphs.svg#glyph" x="70"/>' +
+      '</svg></body></html>';
+    const result = await sanitizerTransformer.transform(makeCtx({ content: html }));
+    const uses = [...new DOMParser().parseFromString(result, 'text/html').querySelectorAll('use')];
+    expect(uses.map((use) => use.getAttribute('x'))).toEqual(['10', '30']);
+    expect(uses[0]?.getAttribute('href')).toBe('#glyph');
+    expect(uses[1]?.getAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBe('#glyph');
+  });
+
+  test('shows an image object from the book as an image, not its fallback text', async () => {
+    // SICP's figures: <object data="fig.svg" type="image/svg+xml">SVG</object>,
+    // whose data the loader has replaced with a blob: URL.
+    const html =
+      '<html><head></head><body><figure>' +
+      '<object style="width: 20.38ex; height: 20.46ex;" data="blob:http://localhost/fig1" type="image/svg+xml" onload="alert(1)">SVG</object>' +
+      '<object data="data:image/png;base64,AAAA">PNG</object>' +
+      '</figure></body></html>';
+    const result = await sanitizerTransformer.transform(makeCtx({ content: html }));
+    const doc = new DOMParser().parseFromString(result, 'text/html');
+    const imgs = [...doc.querySelectorAll('img')];
+    expect(imgs.map((img) => img.getAttribute('src'))).toEqual([
+      'blob:http://localhost/fig1',
+      'data:image/png;base64,AAAA',
+    ]);
+    expect(imgs[0]?.getAttribute('style')).toBe('width: 20.38ex; height: 20.46ex;');
+    expect(imgs[0]?.hasAttribute('onload')).toBe(false);
+    expect(doc.querySelector('object')).toBeNull();
+    expect(doc.body.textContent?.trim()).toBe('');
+  });
+
+  test("keeps an image object's fallback text as the image's alt", async () => {
+    // The alt shows where the fallback did when the image can't load, e.g. a
+    // manifest item missing from the package (EPUB 2 conformance 13_5-BF-01).
+    const html =
+      '<html><head></head><body>' +
+      '<object data="blob:http://localhost/missing" type="image/png">\n  <b>PASS</b>\n</object>' +
+      '<object data="blob:http://localhost/fig" type="image/svg+xml"></object>' +
+      '</body></html>';
+    const result = await sanitizerTransformer.transform(makeCtx({ content: html }));
+    const imgs = [...new DOMParser().parseFromString(result, 'text/html').querySelectorAll('img')];
+    expect(imgs.map((img) => img.getAttribute('alt'))).toEqual(['PASS', null]);
+  });
+
+  test('keeps only the fallback of an object that is not an image from the book', async () => {
+    const html =
+      '<html><head></head><body>' +
+      '<object data="blob:http://localhost/doc" type="text/html">HTML</object>' +
+      '<object data="https://example.invalid/fig.svg" type="image/svg+xml">remote</object>' +
+      '<object data="data:text/html,hi">text</object>' +
+      '</body></html>';
+    const result = await sanitizerTransformer.transform(makeCtx({ content: html }));
+    const doc = new DOMParser().parseFromString(result, 'text/html');
+    expect(doc.querySelector('object, img')).toBeNull();
+    expect(doc.body.textContent?.trim()).toBe('HTMLremotetext');
+  });
+
   const sanitize = async (text: string) => {
     const html = `<html><head></head><body><p>${text}</p></body></html>`;
     return sanitizerTransformer.transform(makeCtx({ content: html }));
@@ -799,15 +897,17 @@ describe('sanitizerTransformer', () => {
 
 describe('languageTransformer', () => {
   let languageTransformer: typeof import('@/services/transformers/language').languageTransformer;
-  let isSameLang: ReturnType<typeof vi.fn>;
   let isValidLang: ReturnType<typeof vi.fn>;
+  let detectLanguage: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
     const langMod = await import('@/utils/lang');
-    isSameLang = langMod.isSameLang as ReturnType<typeof vi.fn>;
     isValidLang = langMod.isValidLang as ReturnType<typeof vi.fn>;
-    isSameLang.mockClear();
+    detectLanguage = langMod.detectLanguage as ReturnType<typeof vi.fn>;
     isValidLang.mockClear();
+    detectLanguage.mockClear();
+    isValidLang.mockReturnValue(true);
+    detectLanguage.mockReturnValue('en');
     ({ languageTransformer } = await import('@/services/transformers/language'));
   });
 
@@ -817,7 +917,6 @@ describe('languageTransformer', () => {
 
   test('does not modify html tag when language is valid and matches primary', async () => {
     isValidLang.mockReturnValue(true);
-    isSameLang.mockReturnValue(true);
     const html = '<html lang="en" xml:lang="en"><head></head><body>Hello</body></html>';
     const result = await languageTransformer.transform(
       makeCtx({ content: html, primaryLanguage: 'en' }),
@@ -834,6 +933,89 @@ describe('languageTransformer', () => {
     // When isValidLang(primaryLanguage) is false, detectLanguage is called, returning 'en'
     expect(result).toContain('lang="en"');
     expect(result).toContain('xml:lang="en"');
+  });
+
+  test('re-reads the content when a non-CJK lang is paired with a non-CJK primary', async () => {
+    detectLanguage.mockReturnValue('zh');
+    const html =
+      '<html lang="en-US" xml:lang="en-US"><head></head><body><p>这是一段普通的中文正文。</p></body></html>';
+    const result = await languageTransformer.transform(
+      makeCtx({ content: html, primaryLanguage: 'en' }),
+    );
+    expect(result).toContain('lang="zh"');
+    expect(result).not.toContain('en-US');
+    expect(result).not.toContain('dir=');
+  });
+
+  // Books imported before the primary language was normalized kept the raw tag.
+  test.each([
+    'en-US',
+    'EN',
+    'eng',
+  ])('treats a stored %s primary as the placeholder', async (primaryLanguage) => {
+    detectLanguage.mockReturnValue('zh');
+    const html = `<html lang="${primaryLanguage}"><head></head><body><p>这是一段普通的中文正文。</p></body></html>`;
+    const result = await languageTransformer.transform(makeCtx({ content: html, primaryLanguage }));
+    expect(result).toContain('lang="zh"');
+  });
+
+  test('detects the language of a CJK section only once', async () => {
+    detectLanguage.mockReturnValue('zh');
+    const html = '<html lang="en"><head></head><body><p>这是一段普通的中文正文。</p></body></html>';
+    await languageTransformer.transform(makeCtx({ content: html, primaryLanguage: 'en' }));
+    expect(detectLanguage).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps a primary language that is not the placeholder', async () => {
+    detectLanguage.mockReturnValue('zh');
+    const html =
+      '<html lang="de-DE" xml:lang="de-DE"><head></head><body><p>这是一段普通的中文正文。</p></body></html>';
+    const result = await languageTransformer.transform(
+      makeCtx({ content: html, primaryLanguage: 'de' }),
+    );
+    expect(result).toBe(html);
+    expect(detectLanguage).not.toHaveBeenCalled();
+  });
+
+  test('only reads the text that detection samples', async () => {
+    detectLanguage.mockReturnValue('zh');
+    const html = `<html lang="en"><head></head><body><p>${'An English sentence. '.repeat(100)}</p><p>中文</p></body></html>`;
+    const result = await languageTransformer.transform(
+      makeCtx({ content: html, primaryLanguage: 'en' }),
+    );
+    expect(result).toBe(html);
+    expect(detectLanguage).not.toHaveBeenCalled();
+  });
+
+  test('leaves an English book with CJK fragments alone when the content is not CJK', async () => {
+    detectLanguage.mockReturnValue('en');
+    const html =
+      '<html lang="en"><head></head><body><p>Mostly English with a 中文 word or two.</p></body></html>';
+    const result = await languageTransformer.transform(
+      makeCtx({ content: html, primaryLanguage: 'en' }),
+    );
+    expect(result).toBe(html);
+    expect(detectLanguage).toHaveBeenCalled();
+  });
+
+  test('does not read the content when it carries no CJK characters', async () => {
+    detectLanguage.mockReturnValue('zh');
+    const html = '<html lang="en"><head></head><body><p>An English sentence.</p></body></html>';
+    const result = await languageTransformer.transform(
+      makeCtx({ content: html, primaryLanguage: 'en' }),
+    );
+    expect(result).toBe(html);
+    expect(detectLanguage).not.toHaveBeenCalled();
+  });
+
+  test('leaves a book whose lang is already CJK alone', async () => {
+    const html =
+      '<html lang="zh-CN" xml:lang="zh-CN"><head></head><body><p>这是一段普通的中文正文。</p></body></html>';
+    const result = await languageTransformer.transform(
+      makeCtx({ content: html, primaryLanguage: 'zh' }),
+    );
+    expect(result).toBe(html);
+    expect(detectLanguage).not.toHaveBeenCalled();
   });
 });
 
@@ -951,6 +1133,32 @@ describe('nbspTransformer', () => {
         makeCtx({ content: html, primaryLanguage: 'ru' }),
       );
       expect(result).toContain(`и${NBSP}в${NBSP}доме`);
+    });
+
+    test('glues a short preposition to a quoted Cyrillic word', async () => {
+      for (const quotedWord of [
+        '«двуручник»',
+        '&laquo;двуручник&raquo;',
+        '&#171;двуручник&#187;',
+        '“двуручник”',
+        '"двуручник"',
+      ]) {
+        const html = `<p>Он смотрел на ${quotedWord}.</p>`;
+        const result = await nbspTransformer.transform(
+          makeCtx({ content: html, primaryLanguage: 'ru' }),
+        );
+        expect(result).toContain(`на${NBSP}${quotedWord}`);
+        expect(result.length).toBe(html.length);
+      }
+    });
+
+    test('does not glue a quoted Latin word or a completed exclamation', async () => {
+      const html = '<p>Он смотрел на «Google». Не! Потом он ушёл.</p>';
+      const result = await nbspTransformer.transform(
+        makeCtx({ content: html, primaryLanguage: 'ru' }),
+      );
+      expect(result).toContain('на «Google»');
+      expect(result).toContain('Не! Потом');
     });
 
     test('does not split a longer word that begins with a short word', async () => {

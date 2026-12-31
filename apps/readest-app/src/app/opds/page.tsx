@@ -1,13 +1,14 @@
 'use client';
 
 import clsx from 'clsx';
-import { useEffect, useState, useCallback, useRef, useMemo } from 'react';
+import { useEffect, useLayoutEffect, useState, useCallback, useRef, useMemo, useId } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { isOPDSCatalog, getPublication, getFeed, getOpenSearch } from 'foliate-js/opds.js';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
-import { isWebAppPlatform } from '@/services/environment';
+import { isTauriAppPlatform, isWebAppPlatform } from '@/services/environment';
+import { recordFlow } from '@/services/sync/dataFlow/log';
 import { downloadFile } from '@/libs/storage';
 import { Toast } from '@/components/Toast';
 import { useThemeStore } from '@/store/themeStore';
@@ -15,13 +16,23 @@ import { useTranslation } from '@/hooks/useTranslation';
 import { useKeyDownActions } from '@/hooks/useKeyDownActions';
 import { useLibraryStore } from '@/store/libraryStore';
 import { useSettingsStore } from '@/store/settingsStore';
+import { saveSysSettings } from '@/helpers/settings';
 import { useCustomOPDSStore } from '@/store/customOPDSStore';
+import { useOPDSShelfStore } from '@/store/opdsShelfStore';
+import { createOPDSBookshelf, insertBookshelf } from '@/services/bookshelves/definitions';
+import { saveBookshelfDraft } from '@/services/bookshelves/persistence';
+import { readBookshelves } from '@/services/bookshelves/state';
+import { computeOpdsCatalogContentId } from '@/services/sync/adapters/opdsCatalog';
 import { queueOPDSBookUploads } from '@/services/opds/cloudUpload';
-import { useTransferQueue } from '@/hooks/useTransferQueue';
+import { getEntryId } from '@/services/opds/feedChecker';
+import { POPULAR_CATALOGS } from '@/services/opds/popularCatalogs';
+import { fetchShelfEntries } from '@/services/opds/shelf';
+import { useTransferManager } from '@/hooks/useTransferQueue';
 import { useTheme } from '@/hooks/useTheme';
 import { useLibrary } from '@/hooks/useLibrary';
+import { useLibraryFileSync } from '@/app/library/hooks/useLibraryFileSync';
 import { eventDispatcher } from '@/utils/event';
-import { navigateToReader } from '@/utils/nav';
+import { navigateToLibrary, navigateToReader } from '@/utils/nav';
 import { getFileExtFromMimeType } from '@/libs/document';
 import { OPDSFeed, OPDSPublication, OPDSSearch, REL } from '@/types/opds';
 import {
@@ -41,15 +52,26 @@ import {
   fetchWithAuth,
   probeAuth,
   needsProxy,
-  needsNativeImageFetch,
   probeFilename,
 } from './utils/opdsReq';
 import { getPublicationDetailHref, parsePublicationDocument } from './utils/opdsPublication';
+import {
+  getOPDSCatalogAuth,
+  isSameOrigin,
+  readOPDSAuthDocument,
+  type OPDSAuthDocument,
+  type OPDSCatalogAuth,
+} from './utils/opdsAuth';
+import { signInToOPDSCatalog } from './utils/opdsAuthSession';
 import { ImportError } from '@/services/errors';
 import { READEST_OPDS_USER_AGENT } from '@/services/constants';
 import { findBookByOPDSSources, upsertOPDSSourceMapping } from '@/services/opds/sourceMap';
-import { applyOPDSCover, getOPDSCoverHref, getOPDSImageCacheFilename } from '@/services/opds/cover';
-import { applyOPDSMetadata, getOPDSBookMetadata } from '@/services/opds/metadata';
+import { applyOPDSCover, getOPDSCoverHref, getOPDSImageURL } from '@/services/opds/cover';
+import {
+  applyOPDSMetadata,
+  getOPDSBookMetadata,
+  getOPDSLocalizedText,
+} from '@/services/opds/metadata';
 import { buildPseStreamFileName } from '@/services/opds/pseStream';
 import { md5 } from '@/utils/md5';
 import { makeOpdsAudioFilePath, opdsAudioIdentity } from '@/services/opds/audiobook';
@@ -57,14 +79,15 @@ import {
   makeBookOrbitAudioFilePath,
   matchBookOrbitAudiobook,
 } from '@/services/bookorbit/audiobookId';
-import { autoPairBookOrbitAudiobook, loadEbookChapterIds } from '@/services/bookorbit/autoPair';
-import { BookOrbitClient } from '@/services/bookorbit/client';
+import { autoPairBookOrbitFromOPDS } from '@/services/bookorbit/autoPair';
 import { pickAudioLinks } from '@/services/opds/audiobook';
 import type { OpdsAudioTrackLink } from '@/services/opds/audiobook';
 import type { Book } from '@/types/book';
 import { FeedView } from './components/FeedView';
+import type { DownloadBatch } from './components/BatchDownloadDialog';
 import { PublicationView } from './components/PublicationView';
 import { SearchView } from './components/SearchView';
+import { AuthView } from './components/AuthView';
 import { Navigation } from './components/Navigation';
 import { normalizeCustomHeaders } from '@/utils/customHeaders';
 import { closeOPDSBrowser, stashOPDSReturnTarget } from './utils/opdsClose';
@@ -72,8 +95,13 @@ import { findExistingBookForPublication } from './utils/findExistingBook';
 import Dialog from '@/components/Dialog';
 import { uniqueId } from '@/utils/misc';
 import { getHorizontalInsetStyle } from '@/utils/insets';
+import {
+  allowsSelfSignedCert,
+  allowsSelfSignedCertAt,
+  type SelfSignedCertOption,
+} from '@/utils/tls';
 
-type ViewMode = 'feed' | 'publication' | 'search' | 'loading' | 'error';
+type ViewMode = 'feed' | 'publication' | 'search' | 'loading' | 'error' | 'auth';
 
 interface OPDSState {
   feed?: OPDSFeed;
@@ -83,6 +111,8 @@ interface OPDSState {
   currentURL: string;
   startURL?: string;
 }
+
+type LoadOptions = { skipHistory?: boolean; isSearch?: boolean };
 
 interface HistoryEntry {
   url: string;
@@ -114,10 +144,17 @@ export default function BrowserPage() {
   } | null>(null);
 
   const [error, setError] = useState<Error | null>(null);
+  // The sign-in a 401 asked for, and the load to retry once signed in (#8711).
+  const [authRequest, setAuthRequest] = useState<{
+    doc: OPDSAuthDocument;
+    url: string;
+    options: LoadOptions;
+  } | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
   const [showAddCatalog, setShowAddCatalog] = useState(false);
   const [newCatalogName, setNewCatalogName] = useState('');
+  const catalogNameId = useId();
 
   const searchParams = useSearchParams();
   const catalogUrl = searchParams?.get('url') || '';
@@ -130,6 +167,8 @@ export default function BrowserPage() {
   // `pub` query param via handleBack/handlePublicationSelect without
   // re-triggering restoration.
   const initialPubMarkerRef = useRef<string | null>(searchParams?.get('pub') ?? null);
+  // A book tapped on a catalog bookshelf opens at its details (#8688).
+  const initialEntryRef = useRef<string | null>(searchParams?.get('entry') ?? null);
   const didRestorePubRef = useRef(false);
   // Remembers the (url,id) pair that the mount-load effect has already
   // kicked off a fetch for. Without this, any unrelated change to the
@@ -142,14 +181,31 @@ export default function BrowserPage() {
   const usernameRef = useRef<string | null | undefined>(undefined);
   const passwordRef = useRef<string | null | undefined>(undefined);
   const customHeadersRef = useRef<Record<string, string>>({});
+  // A sign-in token, and the URL of the catalog or feed whose origin it is for.
+  const signInRef = useRef<{ url: string; accessToken?: string }>({ url: '' });
+  const signInAbortRef = useRef<AbortController | null>(null);
+  // The saved catalog whose certificate choice applies (to its own origin).
+  const certOwnerRef = useRef<SelfSignedCertOption & { url?: string }>({});
   const startURLRef = useRef<string | null | undefined>(undefined);
   const loadingOPDSRef = useRef(false);
   const historyIndexRef = useRef(-1);
   const isNavigatingHistoryRef = useRef(false);
   const searchTermRef = useRef('');
 
+  // The catalog this visit has open, as `getOPDSCatalogAuth` reads it.
+  const getCatalogAuth = (): OPDSCatalogAuth => ({
+    url: signInRef.current.url,
+    accessToken: signInRef.current.accessToken,
+    username: usernameRef.current || undefined,
+    password: passwordRef.current || undefined,
+    customHeaders: customHeadersRef.current,
+  });
+
   useTheme({ systemUIVisible: false });
-  useTransferQueue(libraryLoaded);
+  useTransferManager(libraryLoaded);
+  // A download imports the book here, off the library screen: publish it to
+  // library.json on WebDAV / Google Drive / S3 too (#7464).
+  useLibraryFileSync();
 
   useEffect(() => {
     startURLRef.current = state.startURL;
@@ -213,7 +269,7 @@ export default function BrowserPage() {
   }, []);
 
   const loadOPDS = useCallback(
-    async (url: string, options: { skipHistory?: boolean; isSearch?: boolean } = {}) => {
+    async (url: string, options: LoadOptions = {}) => {
       const { skipHistory = false, isSearch = false } = options;
 
       if (loadingOPDSRef.current) return;
@@ -224,12 +280,26 @@ export default function BrowserPage() {
 
       try {
         const useProxy = isWebAppPlatform();
-        const username = usernameRef.current || '';
-        const password = passwordRef.current || '';
-        const customHeaders = customHeadersRef.current;
-        const res = await fetchWithAuth(url, username, password, useProxy, {}, customHeaders);
+        const { username, password, customHeaders } = getOPDSCatalogAuth(getCatalogAuth(), url);
+        const res = await fetchWithAuth(
+          url,
+          username,
+          password,
+          useProxy,
+          {},
+          customHeaders,
+          allowsSelfSignedCertAt(certOwnerRef.current, url),
+        );
 
         if (!res.ok) {
+          // A catalog that needs a sign-in can offer one with its 401. The
+          // browser hands the token back to the app, so not on the web.
+          const authDoc = isTauriAppPlatform() ? await readOPDSAuthDocument(res) : null;
+          if (authDoc) {
+            setAuthRequest({ doc: authDoc, url, options });
+            setViewMode('auth');
+            return;
+          }
           if (isSearch && res.status === 404) {
             const warnMessage = _('No search results found');
             eventDispatcher.dispatch('toast', {
@@ -261,7 +331,8 @@ export default function BrowserPage() {
           }
         }
 
-        const currentStartURL = startURLRef.current || url;
+        // A search result opens a saved catalog past its start (#9251).
+        const currentStartURL = startURLRef.current || certOwnerRef.current.url || url;
         const responseURL = res.url;
         const text = await res.text();
 
@@ -402,6 +473,14 @@ export default function BrowserPage() {
         passwordRef.current = null;
       }
       customHeadersRef.current = normalizeCustomHeaders(catalog?.customHeaders);
+      // A sign-in not saved on the catalog (none in My Catalogs, or one for a
+      // feed on another origin) lasts for this visit.
+      if (catalog?.accessToken) {
+        signInRef.current = { url: catalog.url, accessToken: catalog.accessToken };
+      }
+      // An ad-hoc URL opened without a saved catalog accepts self-signed
+      // certificates; a saved catalog's choice covers its own origin only.
+      certOwnerRef.current = catalog ?? {};
       if (libraryLoaded) {
         lastLoadedKeyRef.current = loadKey;
         loadOPDS(url);
@@ -413,6 +492,44 @@ export default function BrowserPage() {
       setError(new Error('No OPDS URL provided'));
     }
   }, [catalogUrl, catalogId, settings, libraryLoaded, loadOPDS]);
+
+  const handleSignIn = useCallback(async () => {
+    if (!authRequest) return;
+    // Clicking again starts a new sign-in and abandons the one under way.
+    signInAbortRef.current?.abort();
+    const { signal } = (signInAbortRef.current = new AbortController());
+    try {
+      const token = await signInToOPDSCatalog(authRequest.doc, signal);
+      if (signal.aborted) return;
+      // The token is for the origin that asked for it.
+      signInRef.current = { url: authRequest.url, accessToken: token };
+      const catalogUrl = certOwnerRef.current.url;
+      if (catalogUrl && isSameOrigin(catalogUrl, authRequest.url)) {
+        // Found by content, not id: a sync can give a catalog added here its
+        // synced id meanwhile.
+        const contentId = computeOpdsCatalogContentId(catalogUrl);
+        // The page can open before the store has the list it saves back whole.
+        if (!useCustomOPDSStore.getState().findByContentId(contentId)) {
+          await useCustomOPDSStore.getState().loadCustomOPDSCatalogs(envConfig);
+        }
+        const { findByContentId, updateCatalog, saveCustomOPDSCatalogs } =
+          useCustomOPDSStore.getState();
+        const saved = findByContentId(contentId);
+        if (saved && updateCatalog(saved.id, { accessToken: token })) {
+          await saveCustomOPDSCatalogs(envConfig);
+        }
+      }
+      if (signal.aborted) return;
+      loadOPDS(authRequest.url, authRequest.options);
+    } catch (e) {
+      if (signal.aborted) return;
+      console.warn('OPDS sign-in failed:', e);
+      eventDispatcher.dispatch('toast', { type: 'error', message: _('Failed to connect') });
+    }
+  }, [authRequest, envConfig, loadOPDS, _]);
+
+  // Leaving the sign-in view, or the page, abandons a sign-in still under way.
+  useEffect(() => () => signInAbortRef.current?.abort(), [viewMode, authRequest]);
 
   const handleNavigate = useCallback(
     (url: string, isSearch = false) => {
@@ -502,10 +619,16 @@ export default function BrowserPage() {
     async (url: string): Promise<OPDSPublication | null> => {
       try {
         const useProxy = isWebAppPlatform();
-        const username = usernameRef.current || '';
-        const password = passwordRef.current || '';
-        const customHeaders = customHeadersRef.current;
-        const res = await fetchWithAuth(url, username, password, useProxy, {}, customHeaders);
+        const { username, password, customHeaders } = getOPDSCatalogAuth(getCatalogAuth(), url);
+        const res = await fetchWithAuth(
+          url,
+          username,
+          password,
+          useProxy,
+          {},
+          customHeaders,
+          allowsSelfSignedCertAt(certOwnerRef.current, url),
+        );
         if (!res.ok) return null;
         const text = await res.text();
         return parsePublicationDocument(text, res.url);
@@ -565,11 +688,20 @@ export default function BrowserPage() {
 
   const publicationCoverHref = publication ? getOPDSCoverHref(publication) : undefined;
 
+  // A queue keeps the credentials of the catalog that supplied its links
+  // even if the browser moves to another catalog while it is running.
+  const getDownloadCredentials = useCallback(
+    () => ({ catalog: getCatalogAuth(), certOwner: certOwnerRef.current }),
+    [],
+  );
+
   const handleDownload = useCallback(
     async (
       href: string,
       type?: string,
       onProgress?: (progress: { progress: number; total: number }) => void,
+      downloadPublication = publication,
+      credentials = getDownloadCredentials(),
     ) => {
       if (!appService || !libraryLoaded) return;
       try {
@@ -583,23 +715,29 @@ export default function BrowserPage() {
           }
           return;
         } else {
-          const username = usernameRef.current || '';
-          const password = passwordRef.current || '';
-          const customHeaders = customHeadersRef.current;
+          const { certOwner } = credentials;
+          const { username, password, customHeaders } = getOPDSCatalogAuth(
+            credentials.catalog,
+            url,
+          );
           const useProxy = needsProxy(url);
-          let downloadUrl = useProxy ? getProxiedURL(url, '', true, customHeaders) : url;
+          const downloadUrl = useProxy ? getProxiedURL(url, true, customHeaders) : url;
           const headers: Record<string, string> = {
             'User-Agent': READEST_OPDS_USER_AGENT,
             Accept: '*/*',
             ...(!useProxy ? customHeaders : {}),
           };
           if (username || password) {
-            const authHeader = await probeAuth(url, username, password, useProxy, customHeaders);
+            const authHeader = await probeAuth(
+              url,
+              username,
+              password,
+              useProxy,
+              customHeaders,
+              allowsSelfSignedCertAt(certOwner, url),
+            );
             if (authHeader) {
-              if (!useProxy) {
-                headers['Authorization'] = authHeader;
-              }
-              downloadUrl = useProxy ? getProxiedURL(url, authHeader, true, customHeaders) : url;
+              headers['Authorization'] = authHeader;
             }
           }
 
@@ -617,7 +755,7 @@ export default function BrowserPage() {
             url: downloadUrl,
             headers,
             singleThreaded: true,
-            skipSslVerification: true,
+            skipSslVerification: allowsSelfSignedCertAt(certOwner, url),
             onProgress,
           });
           const probedFilename = await probeFilename(responseHeaders);
@@ -632,25 +770,34 @@ export default function BrowserPage() {
           const { library, setLibrary } = useLibraryStore.getState();
           try {
             const book = await appService.importBook(dstFilePath, library);
+            const publicationCoverHref =
+              downloadPublication && getOPDSCoverHref(downloadPublication);
+            recordFlow({
+              connector: 'opds',
+              direction: 'pull',
+              kind: 'books',
+              bookTitle: book?.title,
+              count: book ? 1 : 0,
+            });
             // The catalog's curated metadata wins over the file's embedded
             // record (#5270) — applied before the cloud upload is queued so
             // peers get the same fields. `publication` already carries the
             // detail-document merge (#4749), so this is the fullest record.
-            if (book && publication) {
-              applyOPDSMetadata(book, getOPDSBookMetadata(publication));
+            if (book && downloadPublication) {
+              applyOPDSMetadata(book, getOPDSBookMetadata(downloadPublication));
             }
             // The catalog's own artwork wins over the one embedded in the file
             // (#5270) — applied before the cloud upload is queued so peers get
             // the same cover. Best effort: never fail the import over it.
             if (book && publicationCoverHref) {
               try {
+                const coverUrl = resolveURL(publicationCoverHref, state.baseURL);
                 await applyOPDSCover({
                   appService,
                   book,
-                  coverUrl: resolveURL(publicationCoverHref, state.baseURL),
-                  username,
-                  password,
-                  customHeaders,
+                  coverUrl,
+                  ...getOPDSCatalogAuth(credentials.catalog, coverUrl),
+                  allowSelfSignedCert: allowsSelfSignedCertAt(certOwner, coverUrl),
                 });
               } catch (coverError) {
                 console.warn('OPDS: failed to apply the feed cover:', coverError);
@@ -659,33 +806,14 @@ export default function BrowserPage() {
             // A BookOrbit entry that offers both formats is one book: importing
             // the ebook is enough to know what the narration is, so pair them
             // outright rather than sending the user to the wizard (#6224).
-            if (book && publication) {
-              const audioHrefs = pickAudioLinks(publication.links ?? [])
+            // Awaited: "Open & Read" appears when this returns, and a reader
+            // opened before the pairing is saved writes its config back
+            // without it (#8684).
+            if (book && downloadPublication) {
+              const audioHrefs = pickAudioLinks(downloadPublication.links ?? [])
                 .map((link) => resolveURL(link.href ?? '', state.baseURL))
                 .filter(Boolean);
-              const native = matchBookOrbitAudiobook(
-                audioHrefs,
-                settings.bookorbit ?? { serverUrl: '', password: '' },
-              );
-              if (native) {
-                void autoPairBookOrbitAudiobook({
-                  book,
-                  bookId: native.bookId,
-                  loadManifest: (id) =>
-                    new BookOrbitClient(
-                      {
-                        serverUrl: settings.bookorbit!.serverUrl,
-                        username: settings.bookorbit!.username,
-                        password: settings.bookorbit!.password,
-                        customHeaders: settings.bookorbit!.customHeaders,
-                      },
-                      { onTokensUpdated: () => {} },
-                    ).getManifest(id),
-                  loadTocChapterIds: (target) => loadEbookChapterIds(appService, target),
-                  appService,
-                  settings,
-                });
-              }
+              await autoPairBookOrbitFromOPDS(book, audioHrefs, appService, settings);
             }
             if (book && catalogSourceId) {
               try {
@@ -701,8 +829,10 @@ export default function BrowserPage() {
             if (book) {
               queueOPDSBookUploads(!!user, useSettingsStore.getState().settings, [book]);
             }
-            setLibrary(library);
-            appService.saveLibraryBooks(library);
+            // importBook appended to the store's own array: hand back a new
+            // one so useLibraryFileSync sees the import (#7464).
+            setLibrary([...library]);
+            await appService.saveLibraryBooks(library);
             return book;
           } catch (importError) {
             console.error('Import error:', importError);
@@ -711,6 +841,12 @@ export default function BrowserPage() {
         }
       } catch (e) {
         console.error('Download error:', e);
+        recordFlow({
+          connector: 'opds',
+          direction: 'pull',
+          kind: 'books',
+          error: e instanceof Error ? e.message : String(e),
+        });
         throw e;
       }
     },
@@ -721,9 +857,32 @@ export default function BrowserPage() {
       libraryLoaded,
       catalogSourceId,
       publication,
-      publicationCoverHref,
+      getDownloadCredentials,
+      settings.bookorbit,
     ],
   );
+
+  const handleDownloadBatch: DownloadBatch = async (items, onProgress) => {
+    const credentials = getDownloadCredentials();
+    const failed: string[] = [];
+    for (const [index, { publication, link }] of items.entries()) {
+      const title = getOPDSLocalizedText(publication.metadata.title) || _('Untitled');
+      try {
+        const book = await handleDownload(
+          link.href,
+          link.type,
+          undefined,
+          publication,
+          credentials,
+        );
+        if (!book) failed.push(title);
+      } catch {
+        failed.push(title);
+      }
+      onProgress(index + 1);
+    }
+    return failed;
+  };
 
   const handleStream = useCallback(
     async (href: string, count: number, title: string, author: string) => {
@@ -795,13 +954,13 @@ export default function BrowserPage() {
           // effort, exactly like the download path (#5270).
           if (publicationCoverHref) {
             try {
+              const coverUrl = resolveURL(publicationCoverHref, state.baseURL);
               await applyOPDSCover({
                 appService,
                 book: stub,
-                coverUrl: resolveURL(publicationCoverHref, state.baseURL),
-                username: usernameRef.current || '',
-                password: passwordRef.current || '',
-                customHeaders: customHeadersRef.current,
+                coverUrl,
+                ...getOPDSCatalogAuth(getCatalogAuth(), coverUrl),
+                allowSelfSignedCert: allowsSelfSignedCertAt(certOwnerRef.current, coverUrl),
               });
             } catch (coverError) {
               console.warn('OPDS: failed to apply the feed cover:', coverError);
@@ -833,52 +992,16 @@ export default function BrowserPage() {
   );
 
   const handleGenerateCachedImageUrl = useCallback(
-    async (url: string, cacheVersion?: string) => {
-      if (!appService) return url;
-      const username = usernameRef.current || '';
-      const password = passwordRef.current || '';
-      const customHeaders = customHeadersRef.current;
-      if (
-        !username &&
-        !password &&
-        Object.keys(customHeaders).length === 0 &&
-        !needsNativeImageFetch(url)
-      ) {
-        return needsProxy(url) ? getProxiedURL(url, '', true) : url;
-      }
-
-      const cachedKey = getOPDSImageCacheFilename(url, cacheVersion);
-      const cachePrefix = await appService.resolveFilePath('', 'Cache');
-      const cachedPath = `${cachePrefix}/${cachedKey}`;
-      if (await appService.exists(cachedPath, 'None')) {
-        return await appService.getImageURL(cachedPath);
-      } else {
-        const useProxy = needsProxy(url);
-        let downloadUrl = useProxy ? getProxiedURL(url, '', true, customHeaders) : url;
-        const headers: Record<string, string> = {
-          ...(!useProxy ? customHeaders : {}),
-        };
-        if (username || password) {
-          const authHeader = await probeAuth(url, username, password, useProxy, customHeaders);
-          if (authHeader) {
-            if (!useProxy) {
-              headers['Authorization'] = authHeader;
-            }
-            downloadUrl = useProxy ? getProxiedURL(url, authHeader, true, customHeaders) : url;
-          }
-        }
-        await downloadFile({
-          appService,
-          dst: cachedPath,
-          cfp: '',
-          url: downloadUrl,
-          singleThreaded: true,
-          skipSslVerification: true,
-          headers,
-        });
-        return await appService.getImageURL(cachedPath);
-      }
-    },
+    async (url: string, cacheVersion?: string) =>
+      appService
+        ? getOPDSImageURL({
+            appService,
+            url,
+            auth: getCatalogAuth(),
+            certOwner: certOwnerRef.current,
+            cacheVersion,
+          })
+        : url,
     [appService],
   );
 
@@ -940,7 +1063,12 @@ export default function BrowserPage() {
   }, [history, historyIndex]);
 
   const handlePublicationSelect = useCallback(
-    (groupIndex: number, itemIndex: number, options: { skipUrlPush?: boolean } = {}) => {
+    (
+      groupIndex: number,
+      itemIndex: number,
+      options: { skipUrlPush?: boolean; replace?: boolean } = {},
+    ) => {
+      const step = options.replace ? 0 : 1;
       setSelectedPublication({ groupIndex, itemIndex });
       setViewMode('publication');
 
@@ -956,9 +1084,9 @@ export default function BrowserPage() {
           selectedPublication: { groupIndex, itemIndex },
         };
 
-        return [...prev.slice(0, historyIndexRef.current + 1), newEntry];
+        return [...prev.slice(0, historyIndexRef.current + step), newEntry];
       });
-      setHistoryIndex((prev) => prev + 1);
+      setHistoryIndex((prev) => prev + step);
 
       // Reflect the open publication in the browser URL so a later
       // router.push('/reader') leaves a recoverable entry behind us in the
@@ -1013,6 +1141,22 @@ export default function BrowserPage() {
     didRestorePubRef.current = true;
     handlePublicationSelect(groupIndex, itemIndex, { skipUrlPush: true });
   }, [viewMode, state.feed, handlePublicationSelect]);
+
+  // Opens the details in place of the list, so Back goes to the bookshelf. The
+  // list may have moved on since the shelf read it: without the book, it stays.
+  useLayoutEffect(() => {
+    const entryId = initialEntryRef.current;
+    if (!entryId || initialPubMarkerRef.current || viewMode !== 'feed' || !state.feed) return;
+    initialEntryRef.current = null;
+    const { publications, groups = [] } = state.feed;
+    [{ publications }, ...groups].some((section, index) => {
+      const itemIndex =
+        section.publications?.findIndex((pub) => getEntryId(pub, state.baseURL) === entryId) ?? -1;
+      if (itemIndex < 0) return false;
+      handlePublicationSelect(index - 1, itemIndex, { skipUrlPush: true, replace: true });
+      return true;
+    });
+  }, [viewMode, state.feed, state.baseURL, handlePublicationSelect]);
 
   const canGoBack = historyIndex > 0;
   const canGoForward = historyIndex < history.length - 1;
@@ -1075,9 +1219,16 @@ export default function BrowserPage() {
         catalogId: catalogSourceId,
         sourceUrls,
         library,
-      }).then((book) => {
-        if (!cancelled && book) setExistingBookForPublication(book);
-      });
+      })
+        .then((book) => {
+          if (!cancelled && book) setExistingBookForPublication(book);
+        })
+        .catch((error) => {
+          // Best-effort lookup: if the source-map database is corrupt or
+          // unavailable (web OPFS), skip the "Open & Read" badge rather
+          // than emit an unhandled rejection on every page view.
+          console.warn('OPDS: source map lookup failed:', error);
+        });
     }
     return () => {
       cancelled = true;
@@ -1111,8 +1262,14 @@ export default function BrowserPage() {
       url: state.currentURL,
       username: usernameRef.current || undefined,
       password: passwordRef.current || undefined,
+      accessToken: isSameOrigin(signInRef.current.url, state.currentURL)
+        ? signInRef.current.accessToken
+        : undefined,
       customHeaders: customHeadersRef.current,
       autoDownload: catalog?.autoDownload || false,
+      showNew: catalog?.showNew,
+      redownloadUpdated: catalog?.redownloadUpdated,
+      allowSelfSignedCert: allowsSelfSignedCert(certOwnerRef.current),
     });
 
     useCustomOPDSStore.getState().saveCustomOPDSCatalogs(envConfig);
@@ -1126,6 +1283,54 @@ export default function BrowserPage() {
     setShowAddCatalog(false);
   }, [newCatalogName, state.currentURL, catalog, envConfig, _]);
 
+  const handleAddToBookshelf = async () => {
+    if (!appService || !state.feed) return;
+    const { settings, setSettingsDialogOpen } = useSettingsStore.getState();
+    const shelves = readBookshelves(settings);
+    // The shelf shows the start of the list, whichever page is open.
+    const firstPage = state.feed.links?.find((link) => [link.rel].flat().includes('first'))?.href;
+    const url = firstPage ? resolveURL(firstPage, state.baseURL) : state.currentURL;
+    let shelf = shelves.find((s) => s.opds?.url === url);
+    let failure = _('Failed to connect');
+    try {
+      if (!shelf) {
+        const catalogName =
+          catalog?.name ||
+          POPULAR_CATALOGS.find((c) => c.id === catalogId)?.name ||
+          new URL(url).host;
+        const title = getOPDSLocalizedText(state.feed.metadata?.title) || catalogName;
+        const list = { url, title, catalogId: catalog?.contentId || catalog?.id, catalogName };
+        const entries = await fetchShelfEntries(list, catalog);
+        if (!entries.length) {
+          eventDispatcher.dispatch('toast', { type: 'info', message: _('No books in this list') });
+          return;
+        }
+        // Some lists have a title that says little away from their catalog, as "All Books".
+        const name = title.includes(catalogName) ? title : `${catalogName}: ${title}`;
+        shelf = createOPDSBookshelf(name, list);
+        failure = _('Failed to save bookshelves.');
+        await saveBookshelfDraft(envConfig, shelves, insertBookshelf(shelves, shelf));
+        await useOPDSShelfStore.getState().add(appService, shelf.id, entries);
+      }
+    } catch (error) {
+      console.error('OPDS: failed to add the list to the bookshelf:', error);
+      eventDispatcher.dispatch('toast', { type: 'error', message: failure });
+      return;
+    }
+    // The library opens the shelf's settings, not the ones this was opened from.
+    setSettingsDialogOpen(false);
+    const params = new URLSearchParams(sessionStorage.getItem('lastLibraryParams') ?? '');
+    params.delete('opds');
+    params.set('editBookshelf', shelf.id);
+    params.set('t', `${Date.now()}`);
+    navigateToLibrary(router, params.toString());
+  };
+
+  const isWebPwa = appService?.appPlatform === 'web' && appService.hasSafeAreaInset;
+  const listView = settings.opdsViewMode === 'list';
+  const handleToggleListView = () =>
+    saveSysSettings(envConfig, 'opdsViewMode', listView ? 'grid' : 'list');
+
   return (
     <div
       className={clsx(
@@ -1134,7 +1339,7 @@ export default function BrowserPage() {
       )}
     >
       <div
-        className='relative top-0 z-40 w-full'
+        className={clsx('top-0 z-40 w-full', isWebPwa ? 'bg-base-100 sticky' : 'relative')}
         style={{
           paddingTop: `${safeAreaInsets?.top || 0}px`,
           // Clear iPhone Duo's side status strip (#6307).
@@ -1155,6 +1360,8 @@ export default function BrowserPage() {
           resolveURL={resolveURL}
           onNavigate={handleNavigate}
           onAddCatalog={handleOpenAddCatalog}
+          listView={viewMode === 'feed' ? listView : undefined}
+          onToggleListView={handleToggleListView}
         />
       </div>
       <main className='flex-1 overflow-auto'>
@@ -1181,6 +1388,14 @@ export default function BrowserPage() {
           </div>
         )}
 
+        {viewMode === 'auth' && authRequest && (
+          <AuthView
+            doc={authRequest.doc}
+            onSignIn={handleSignIn}
+            onGenerateCachedImageUrl={handleGenerateCachedImageUrl}
+          />
+        )}
+
         {viewMode === 'feed' && state.feed && (
           <FeedView
             feed={state.feed}
@@ -1191,6 +1406,10 @@ export default function BrowserPage() {
             onGenerateCachedImageUrl={handleGenerateCachedImageUrl}
             isOPDSCatalog={isOPDSCatalog}
             onAddCatalog={handleOpenAddCatalog}
+            onAddToBookshelf={appService && libraryLoaded ? handleAddToBookshelf : undefined}
+            scrollKey={state.currentURL}
+            onDownloadBatch={appService && libraryLoaded ? handleDownloadBatch : undefined}
+            listView={listView}
           />
         )}
 
@@ -1227,10 +1446,14 @@ export default function BrowserPage() {
       >
         <div className='flex flex-col gap-4 pt-2'>
           <div className='flex flex-col'>
-            <label className='flex select-none items-center justify-between px-1 py-2'>
+            <label
+              htmlFor={catalogNameId}
+              className='flex select-none items-center justify-between px-1 py-2'
+            >
               <span className='text-sm font-medium text-sm'>{_('Catalog Name')}</span>
             </label>
             <input
+              id={catalogNameId}
               type='text'
               value={newCatalogName}
               onChange={(e) => setNewCatalogName(e.target.value)}

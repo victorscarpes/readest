@@ -99,3 +99,92 @@ Moved from MEMORY.md to keep the index small. One line per memory; open the link
 - [#5823 Azure translate](azure-translate-regional-redirect-5823.md) MERGED #5826, CLOSED; bing www 302 -> cn = silent ECHO; worktree submodule file:// quirk
 - [#5142/#5757 bookmark pull on fixed layout](bookmark-pull-fixed-layout-5142.md) `abe180cbd` on dev; gate = hasVerticalPanning; Xiaomi-verified via CDP synthetic touch
 - [#5601 bulk folder import exhaustion](bulk-folder-import-exhaustion-5601.md) #5607+#5615 MERGED, verified; Android `allow_paths_in_scopes` silent no-op UNFIXED
+- [#6511 Pagebound progress sync](pagebound-sync-6511.md) MERGED #6528 (6c3ca474a)…
+- [#6439 reverse wheel + hide e-ink bookshelf buttons](reverse-wheel-hide-bookshelf-buttons-6439.md) MERGED #6448 (b3b928123)…
+- [#6286 Word Lens Arabic + Traditional Chinese](wordlens-en-ar-zh-hant-6286.md) MERGED #6303 (bd15c03ba), CDN sync…
+- [#6423 annotations list jumped on click](booknote-list-jump-on-click-6423.md) MERGED #6468 (e43651097); skip…
+- [#6221 previous page image strip on the next page](image-column-spill-6221.md) MERGED #6252 (35d7e49e8) +…
+- [#6128 image highlight 2px stripe on next page](image-highlight-page-spill-6128.md) MERGED #6182 (d61366835) +…
+- [#5976 lock horizontal panning](pdf-lock-horizontal-pan-5976.md) MERGED #6030 (63fb3230e) +…
+- [#6088 `[xml|lang]`/`:lang()` dead on xml:lang](xml-lang-namespace-selector-6088.md) MERGED #6090 (04379b8f8); `xml` prefix never declared; body{color} loss BY DESIGN; Use Book Layout ON skips paragraph-layout styles and body{line-height:unset}
+- [#6239 curl on PDF/CBZ/fixed-layout](fixed-layout-page-curl-6239.md) MERGED #6246 (91eb09c35) +…
+- [#6200 selection in Paragraph Mode](paragraph-mode-selection-6200.md) MERGED #6258 (6e23b2507)…
+- [#6222 macOS traffic lights gone on library / position jumps](traffic-lights-library-orphan-hide-6222.md) MERGED #6253 (030f9c025)…
+- [#6003 calibre OPDS pubdate](opds-calibre-pubdate-vs-date-added-6003.md) fix = foliate-js#88 MERGED…
+- [#6160 imported highlight tap dead](readera-imported-highlight-tap-6160.md) stale null progress in…
+- [#6390 toolbar covered footnote popup](footnote-popup-toolbar-overlap-6390.md) toolbar takes the side the popup…
+- [#6380 PDF/comic turns instant on Windows](desktop-capture-webview-cdp-6380.md) capture was macOS-only; CDP…
+- [#6374 iOS system-mode swipe brightness snapped back](ios-system-brightness-sync-6374.md) `persist` write-through +…
+- [#6406 EPUB open parallel + zip workers](epub-open-parallel-zip-workers-6406.md) MERGED 2cd6915bd; zip.js workers =…
+- [#6227 video controls but 0:00](epub-undeclared-media-manifest-6227.md) mp4 in zip, NOT in OPF manifest…
+- [#6513 Duokan ~slim cover](duokan-slim-cover-6513.md) tall fullscreen pages swap in…
+- [#6503 dark-mode selected word unreadable](dark-selection-text-6503.md) Chromium default selection =…
+- [#6449 iPhone footer vs rounded corners](ios-footer-corner-radius-6449.md) #6429 had NO iOS radius; iOS 26…
+- [#6442 pages-left counter stalled](pages-left-counter-stall-6442.md) regression from #6319 (+ #6450 last…
+- [#6155/#6212 Duokan footnotes froze paged mode](duokan-footnote-image-clamp-thrash-6155.md) FIXED foliate-js#96 (b9dcd03) +…
+- [#6253 set_window_title dead at runtime](app-command-acl-manifest-6253.md) app commands need build.rs…
+- [MiMo Custom TTS via chat completions](custom-tts-mimo-chat-completions.md) MERGED
+- [#258 custom OpenAI-compatible TTS (BYOK)](custom-tts-byok-258.md) MERGED #6746
+- [Edge TTS endpoint moved](edge-tts-msedgeservices-endpoint-6722.md) MERGED #6722
+- [#6719 iOS 16 share sheet never opened](ios16-sharekit-url-parse-6719.md) MERGED #6770
+- [#4937 Android Lookup App picker](android-lookup-app-picker-4937.md) MERGED #7272
+- [#6723 center+indent-0 !important](text-align-center-important-6723.md) MERGED #6763
+- [#6656 blockquote paragraphs kept margins](blockquote-paragraph-margins-6656.md) MERGED #6759
+- [#5830 quote cards](quote-card-5830.md) MERGED #6701
+- [Shared listener dies in reader iframes](sentry-iframe-shared-listener-dead.md) MERGED #6771
+- [#6527 Hardcover on reader sync row](hardcover-sync-row-6527.md) MERGED
+- [#6271 BookDrop rang on reader open](bookdrop-cue-priming-rang-on-reader-open-6271.md) MERGED #6277
+- [#6199 external links opened on a stray tap](external-link-confirm-6199.md) MERGED #6254
+- [#6141 ghost highlight after adjust+delete](annotation-edit-ghost-highlight-6141.md) MERGED #6357
+- [#5939 edge gestures vs mid-touch selection](edge-gesture-selection-after-touchstart-5939.md) MERGED #5958
+- [Reader remount: section doc briefly rootless](reader-remount-rootless-section-doc.md) MERGED #6758
+- [#6865 translator Thinking Default/Off](translator-thinking-off-6865.md) MERGED #7275
+- [#7276 Ignore publisher font names](ignore-publisher-fonts-7276.md) MERGED #7298
+- [RSVP let the screen sleep](rsvp-screen-wake-lock.md) MERGED #7200
+- [#1750 Notion sync](notion-sync-pr-5949-review.md) MERGED #5949
+- [TTS voice preview + Voice Library](tts-voice-preview-library.md) MERGED #7322
+- [#7312 approve sender blocked by CORS](send-approve-sender-cors-7312.md) MERGED
+- [localeCompare options = per-call collator](localecompare-options-collator-perf.md) MERGED #6693
+- [Curl/Flip chrome flashes: invalidate lifted cover](curl-toolbar-flash-invalidate-cover.md) MERGED #7343; CDP window.ipc hook
+- [#7171 native cover above the keyboard](native-cover-above-ime-7171.md) MERGED #7191
+- [iOS native paper curl #7046](ios-native-paper-curl-7046.md) MERGED c811741af
+- [Carousel spine lost on remount](carousel-spine-lost-on-remount.md) MERGED #6624+#6625
+
+- [#7471 Dynamic Island blank: hidden home indicator or status bar](dynamic-island-home-indicator-7471.md) MERGED #7717
+- [OPDS covers 403 from hotlink-protected CDNs: webview Referer](opds-cover-hotlink-referer-8058.md) MERGED #8058
+- [#7566 CarPlay pick waited for unlock](carplay-locked-cold-start-7566.md) MERGED #7646, sim only
+- [Character tracking direction](character-tracking-direction.md) #6690 CLOSED
+- [#7575 Auto Scroll page wipe: DOM copy](auto-scroll-page-wipe-7575.md) MERGED #7869
+- [Word Lens hint change left highlights misaligned](wordlens-gloss-highlight-redraw.md) MERGED #7616
+- [Sanitizer unwraps <rb>; rb ruby repros need Allow JavaScript](sanitizer-strips-rb-ruby.md) MERGED #7405
+- [#7621 stale narration load took over the clock after a skip](narration-stale-load-7621.md) MERGED #7627
+- [#6792 single-section chapter pull](single-section-chapter-pull-6792.md) MERGED #7422
+- [#7635 rapid push swipes: touch takeover](push-turn-touch-takeover-7635.md) MERGED
+- [#7599 scrolled-mode zoom kept the offset, not the text](scrolled-zoom-keeps-offset-7599.md) MERGED
+- [#6676 cover split across columns in WebKit only](lone-image-page-webkit-split-6676.md) MERGED #7794 #7804 #7828
+- [WebKit SVG filters resolve in the same document only](webkit-svg-filter-same-document-only.md) MERGED #7724
+- [#7553 macOS file URL encodes ; as %3B](macos-file-url-semicolon-encoding-7553.md) MERGED #7554
+- [#7482 highlight from paragraph start: CFI start between children](cfi-range-start-between-children-7482.md) MERGED; readest pins off-main foliate
+- [#7537 footnote check rejects rich <sup> notes + orphan popup](footnote-check-superscript-7537.md) MERGED #7541
+- [#7564 FB2→EPUB span-wrapped notes jumped to notes page](footnote-fb2-span-notes-7564.md) MERGED; worktree foliate origin is the local mirror
+- [#7567 login page reopened by Android back](auth-back-history-stack-7567.md) MERGED #7568
+- [#8045 iOS Copy menu hidden on app text](ios-system-menu-app-text-8045.md) MERGED #8050
+- [#6662 page count at import + Pages sort](import-page-count-6662.md) MERGED
+
+
+## Moved from the index 2026-12-16
+- [#7887 iOS web app top-edge blur: needs an opaque fixed/sticky box](ios-web-app-top-edge-blur-7887.md) MERGED #7888; /user + /hardcover unchecked
+- [iPhone Duo series + #7146 orientation lock](iphone-duo-6307-column-gap.md) MERGED
+- [#6989 iOS narration in place](narration-ios-file-window-6989.md) MERGED
+- [EPUB meta-cover href picked wrong cover](epub-meta-cover-href.md)
+- [Reading widget E-ink black-on-dark](reading-widget-eink-dark-mode.md)
+- [#6618 dictionary text unreadable in dark](dict-dark-mode-text-colors-6618.md)
+- [#6347 series index cover badge](series-index-badge-6347.md)
+- [#6607 Plans page dropped the book](plans-page-back-to-reader-6607.md)
+- [#6400 inverted image blank on Android](invert-image-blank-android-6400.md)
+- [#6568 iOS annotation cards expand on scroll](ios-touchstart-hover-annotation-expand-6568.md)
+- [#6433/#6457 media keys + desktop Now Playing](desktop-now-playing-6457.md)
+- [#6360 BookDrop own section](bookdrop-own-section-6360.md)
+- [#7364 narration staging OOM via Android JSON IPC](narration-stage-ipc-oom-7364.md) MERGED
+- [#6104 bookshelf clicks reopened the URL-launched book](deeplink-coldstart-hijacks-spawned-windows-6104.md)
+- [#5650 CDN 52x retry + metadata backfill](novel-import-transient-fetch-metadata-5650.md) MERGED

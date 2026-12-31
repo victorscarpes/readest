@@ -17,6 +17,8 @@ vi.mock('@/utils/event', () => ({
 }));
 
 import TTSLyricsView from '@/app/reader/components/tts/TTSLyricsView';
+import type { Speech } from '@/services/tts/roleVoices';
+import type { TTSCharacter } from '@/services/tts/types';
 
 // jsdom has no layout engine: every offset is 0, so the geometry the view
 // measures has to be supplied. Lines are 40px tall, stacked under the
@@ -96,6 +98,8 @@ const defaults = {
   isEink: false,
   onGetLyricPage: vi.fn().mockResolvedValue({ current: 6, next: 7, total: 30 }),
   onPlayFrom: vi.fn().mockResolvedValue(undefined),
+  characters: [] as TTSCharacter[],
+  onPickSpeaker: vi.fn(),
 };
 
 const renderView = (overrides: Partial<React.ComponentProps<typeof TTSLyricsView>> = {}) =>
@@ -118,6 +122,82 @@ describe('TTSLyricsView', () => {
     expect(lineOf('First sentence.').textContent).toBe('First sentence.');
     expect(lineOf('Second sentence.').textContent).toBe('Second sentence.A');
     expect(lineOf('Third sentence.').textContent).toBe('Third sentence.B');
+  });
+
+  describe('naming who speaks', () => {
+    const characterOf = (name: string): TTSCharacter => ({
+      id: name,
+      name,
+      aliases: [],
+      voices: {},
+    });
+    const characters = [characterOf('Tom'), characterOf('Anna')];
+    const speech = (speaker: TTSCharacter | undefined, quote: number): Speech => ({
+      speaker,
+      paragraph: 'p',
+      quotes: [quote],
+    });
+    const speakers = [characters.map(speech), [], [], [speech(undefined, 2)]];
+    const names = () => screen.getAllByLabelText('Change Speaker') as HTMLSelectElement[];
+
+    test('shows their names above the line, and the reading voice where it was picked', () => {
+      renderView({ speakers, characters });
+      const rows = [...document.querySelectorAll('[data-lyric-line]')];
+      expect(
+        names().map((name) => [
+          name.selectedOptions[0]!.label,
+          rows.indexOf(name.closest('[data-lyric-line]')!),
+        ]),
+      ).toEqual([
+        ['Tom', 0],
+        ['Anna', 0],
+        ['Reading Voice', 3],
+      ]);
+    });
+
+    test('a name lists everyone once it is about to open, and picks one', () => {
+      const onPickSpeaker = vi.fn();
+      renderView({ speakers, characters, onPickSpeaker });
+      const name = names()[1]!;
+      // A chapter can have hundreds of names, and a book dozens of characters.
+      expect(name.options).toHaveLength(1);
+      fireEvent.pointerDown(name);
+      expect([...name.options].map(({ label }) => label)).toEqual(['Tom', 'Anna', 'Reading Voice']);
+      fireEvent.change(name, { target: { value: '' } });
+      expect(onPickSpeaker).toHaveBeenCalledWith(speakers[0]![1], '');
+    });
+
+    test('names are not drawn again at each sentence', () => {
+      const props = { ...defaults, speakers, characters };
+      const drawn = vi.fn();
+      const watched = {
+        ...characters[0]!,
+        get name() {
+          drawn();
+          return 'Tom';
+        },
+      };
+      props.speakers = [[speech(watched, 0)], [], [], []];
+      const { rerender } = render(<TTSLyricsView {...props} />);
+      drawn.mockClear();
+      rerender(<TTSLyricsView {...props} activeIndex={1} />);
+      expect(drawn).not.toHaveBeenCalled();
+    });
+
+    test('the sheet stays where it is while the list is open', () => {
+      const props = { ...defaults, speakers, characters };
+      const { rerender } = render(<TTSLyricsView {...props} />);
+      const scroll = vi.fn();
+      scroller().scrollTo = scroll;
+      const name = names()[0]!;
+      name.focus();
+      const open = vi.spyOn(name, 'matches').mockImplementation((query) => query === ':open');
+      rerender(<TTSLyricsView {...props} activeIndex={2} />);
+      expect(scroll).not.toHaveBeenCalled();
+      open.mockRestore();
+      rerender(<TTSLyricsView {...props} activeIndex={3} />);
+      expect(scroll).toHaveBeenCalled();
+    });
   });
 
   test('renders every sentence and marks the spoken one', () => {
@@ -149,6 +229,28 @@ describe('TTSLyricsView', () => {
     rerender(<TTSLyricsView {...props} activeIndex={31} />);
     expect(scroller().scrollTo).toHaveBeenLastCalledWith(
       expect.objectContaining({ top: 1260, behavior: 'smooth' }),
+    );
+  });
+
+  test('opens onto the spoken line outright, then glides to the next', () => {
+    // Line 2 is only half a viewport down, yet opening the player must not
+    // animate the scroll to it.
+    const { rerender } = renderView({ activeIndex: 2 });
+    expect(scroller().scrollTo).toHaveBeenLastCalledWith(
+      expect.objectContaining({ top: 100, behavior: 'auto' }),
+    );
+    rerender(<TTSLyricsView {...defaults} activeIndex={3} />);
+    expect(scroller().scrollTo).toHaveBeenLastCalledWith(
+      expect.objectContaining({ top: 140, behavior: 'smooth' }),
+    );
+  });
+
+  test('still opens outright when the lines arrive after the spoken index', () => {
+    // The spoken index is known at once; the chapter's lines load after it.
+    const { rerender } = renderView({ lines: [], activeIndex: 2 });
+    rerender(<TTSLyricsView {...defaults} activeIndex={2} />);
+    expect(scroller().scrollTo).toHaveBeenLastCalledWith(
+      expect.objectContaining({ top: 100, behavior: 'auto' }),
     );
   });
 

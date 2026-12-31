@@ -12,6 +12,7 @@ mod desktop;
 mod mobile;
 
 mod commands;
+mod cover_screen;
 mod error;
 mod models;
 mod platform;
@@ -53,7 +54,15 @@ impl<R: Runtime> Default for DirectoryCallbackState<R> {
 
 /// Initializes the plugin.
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
-    Builder::new("native-bridge")
+    // The app calls this before UIApplicationMain, while iOS still takes it.
+    #[cfg(target_os = "ios")]
+    unsafe {
+        mobile::register_background_refresh()
+    };
+    let builder = Builder::new("native-bridge");
+    #[cfg(desktop)]
+    let builder = builder.on_page_load(|webview, _| desktop::remove_page_covers(webview));
+    builder
         .invoke_handler(tauri::generate_handler![
             commands::auth_with_safari,
             commands::auth_with_custom_tab,
@@ -83,6 +92,18 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::get_external_sdcard_path,
             commands::open_external_url,
             commands::show_lookup_popover,
+            commands::get_lookup_apps,
+            commands::set_lookup_app,
+            commands::anki_status,
+            commands::anki_request_permission,
+            commands::anki_list_decks,
+            commands::anki_list_note_types,
+            commands::anki_read_deck,
+            commands::anki_add_notes,
+            commands::anki_update_tags,
+            commands::anki_note_type,
+            commands::anki_upgrade_note_type,
+            commands::anki_set_entries,
             commands::select_directory,
             commands::show_file_picker,
             commands::get_storefront_region_code,
@@ -99,10 +120,18 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::update_bookshelf_widget,
             commands::get_bookshelf_widget_instances,
             commands::set_bookshelf_widget_catalog,
+            commands::query_pen_capabilities,
+            commands::start_raw_drawing,
+            commands::stop_raw_drawing,
             commands::update_reading_widget,
             commands::get_reading_widget_instances,
             commands::set_reading_widget_catalog,
+            cover_screen::get_cover_screen_status,
+            cover_screen::set_cover_screen_book,
+            cover_screen::start_cover_screen,
+            cover_screen::stop_cover_screen,
             commands::capture_webview_region,
+            commands::paper_curl,
             commands::cover_webview_region,
             commands::uncover_webview_region,
             commands::set_selection_suppressed,
@@ -110,6 +139,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::read_share_clip_html,
             commands::icloud_container_status,
             commands::icloud_ensure_downloaded,
+            commands::on_device_llm_status,
+            commands::on_device_llm_generate,
+            commands::on_device_llm_cancel,
         ])
         .setup(|app, api| {
             #[cfg(mobile)]

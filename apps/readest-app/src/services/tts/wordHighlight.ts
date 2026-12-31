@@ -53,22 +53,35 @@ export const rangeTextExcludingInert = (base: Range): string => {
   return out;
 };
 
-export const computeWordOffsets = (text: string, words: string[]): (TTSWordOffset | null)[] => {
+export const computeWordOffsets = (
+  text: string,
+  words: string[],
+  from = 0,
+): (TTSWordOffset | null)[] => {
   const offsets: (TTSWordOffset | null)[] = [];
-  let cursor = 0;
+  let cursor = from;
   for (const word of words) {
     const trimmed = word.trim();
     if (!trimmed) {
       offsets.push(null);
       continue;
     }
-    const index = text.indexOf(trimmed, cursor);
+    let index = text.indexOf(trimmed, cursor);
+    let length = trimmed.length;
+    if (/\s/.test(trimmed)) {
+      // Cached boundaries can come from a copy of the sentence with other
+      // whitespace in it ("de ex." with a no-break space).
+      const words = trimmed.split(/\s+/).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      const match = new RegExp(words.join('\\s+')).exec(text.slice(cursor));
+      index = match ? cursor + match.index : -1;
+      length = match?.[0].length ?? 0;
+    }
     if (index === -1) {
       offsets.push(null);
       continue;
     }
-    offsets.push({ start: index, end: index + trimmed.length });
-    cursor = index + trimmed.length;
+    offsets.push({ start: index, end: index + length });
+    cursor = index + length;
   }
   return offsets;
 };
@@ -91,6 +104,19 @@ export const findBoundaryIndexAtTime = (
     }
   }
   return result;
+};
+
+// No word starts before the speech does. A forced aligner can still place the
+// first word inside the leading silence, and its words run early by about the
+// same amount throughout the clip, so shift them all by that lead. Otherwise
+// the second word lights up as soon as the first becomes audible.
+export const alignBoundariesToSpeech = <T extends { offset: number }>(
+  boundaries: T[],
+  speechStartSec: number,
+): T[] => {
+  const lead = Math.round(speechStartSec * TICKS_PER_SECOND) - (boundaries[0]?.offset ?? Infinity);
+  if (!(lead > 0)) return boundaries;
+  return boundaries.map((boundary) => ({ ...boundary, offset: boundary.offset + lead }));
 };
 
 // Extract the sub-range covering [start, end) of base.toString(). Walks the

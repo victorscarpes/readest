@@ -1,7 +1,8 @@
 import { embed, embedMany } from 'ai';
+import { checkBookIndexAbort, runBookIndex, withRequestSignal } from './bookIndexJobs';
 import { aiStore } from './storage/aiStore';
 import { chunkSection, extractTextFromDocument } from './utils/chunker';
-import { withRetryAndTimeout, AI_TIMEOUTS, AI_RETRY_CONFIGS } from './utils/retry';
+import { withRetry, AI_TIMEOUTS, AI_RETRY_CONFIGS } from './utils/retry';
 import { getAIProvider } from './providers';
 import { aiLogger } from './logger';
 import type { AISettings, TextChunk, ScoredChunk, EmbeddingProgress, BookIndexMeta } from './types';
@@ -24,8 +25,6 @@ export interface BookDocType {
   toc?: TOCItem[];
   metadata?: { title?: string | { [key: string]: string }; author?: string | { name?: string } };
 }
-
-const indexingStates = new Map<string, IndexingState>();
 
 export async function isBookIndexed(bookHash: string): Promise<boolean> {
   const indexed = await aiStore.isIndexed(bookHash);
@@ -58,10 +57,39 @@ function getChapterTitle(toc: TOCItem[] | undefined, sectionIndex: number): stri
   return toc[0]?.label || `Section ${sectionIndex + 1}`;
 }
 
+function withEmbeddingRetry<T>(
+  request: (abortSignal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  return withRetry(
+    () => {
+      checkBookIndexAbort(signal);
+      return withRequestSignal(signal, request, timeoutMs);
+    },
+    { ...AI_RETRY_CONFIGS.EMBEDDING, signal },
+  );
+}
+
 export async function indexBook(
   bookDoc: BookDocType,
   bookHash: string,
   settings: AISettings,
+  onProgress?: (progress: EmbeddingProgress) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  return runBookIndex(
+    bookHash,
+    (jobSignal) => indexBookInternal(bookDoc, bookHash, settings, jobSignal, onProgress),
+    signal,
+  );
+}
+
+async function indexBookInternal(
+  bookDoc: BookDocType,
+  bookHash: string,
+  settings: AISettings,
+  signal: AbortSignal,
   onProgress?: (progress: EmbeddingProgress) => void,
 ): Promise<void> {
   const startTime = Date.now();
@@ -86,28 +114,20 @@ export async function indexBook(
     return current;
   });
 
-  const state: IndexingState = {
-    bookHash,
-    status: 'indexing',
-    progress: 0,
-    chunksProcessed: 0,
-    totalChunks: 0,
-  };
-  indexingStates.set(bookHash, state);
-
   try {
     onProgress?.({ current: 0, total: 1, phase: 'chunking' });
     aiLogger.rag.indexProgress('chunking', 0, sections.length);
     const allChunks: TextChunk[] = [];
 
     for (let i = 0; i < sections.length; i++) {
+      checkBookIndexAbort(signal);
       const section = sections[i]!;
       try {
         const doc = await section.createDocument();
         const text = extractTextFromDocument(doc);
         if (text.length < 100) continue;
         const sectionChunks = chunkSection(
-          doc,
+          text,
           i,
           getChapterTitle(toc, i),
           bookHash,
@@ -120,12 +140,10 @@ export async function indexBook(
       }
     }
 
+    checkBookIndexAbort(signal);
     aiLogger.chunker.complete(bookHash, allChunks.length);
-    state.totalChunks = allChunks.length;
 
     if (allChunks.length === 0) {
-      state.status = 'complete';
-      state.progress = 100;
       aiLogger.rag.indexComplete(bookHash, 0, Date.now() - startTime);
       return;
     }
@@ -139,37 +157,46 @@ export async function indexBook(
           : settings.aiGatewayEmbeddingModel || 'text-embedding-3-small';
     aiLogger.embedding.start(embeddingModelName, allChunks.length);
 
-    const texts = allChunks.map((c) => c.text);
     try {
-      const { embeddings } = await withRetryAndTimeout(
-        () =>
-          embedMany({
-            model: provider.getEmbeddingModel(),
-            values: texts,
-          }),
-        AI_TIMEOUTS.EMBEDDING_BATCH,
-        AI_RETRY_CONFIGS.EMBEDDING,
-      );
-
-      for (let i = 0; i < allChunks.length; i++) {
-        allChunks[i]!.embedding = embeddings[i];
-        state.chunksProcessed = i + 1;
-        state.progress = Math.round(((i + 1) / allChunks.length) * 100);
+      const model = provider.getEmbeddingModel();
+      // Keep one HTTP request per signal. Ollama sends each input separately,
+      // while OpenRouter and AI Gateway accept Reedy's 16 inputs in one call.
+      const batchSize = settings.provider === 'ollama' ? 1 : 16;
+      let embedded = 0;
+      for (let start = 0; start < allChunks.length; start += batchSize) {
+        const batch = allChunks.slice(start, start + batchSize);
+        const values = batch.map((chunk) => chunk.text);
+        const { embeddings } = await withEmbeddingRetry(
+          (abortSignal) => embedMany({ model, values, abortSignal, maxRetries: 0 }),
+          AI_TIMEOUTS.EMBEDDING_BATCH,
+          signal,
+        );
+        for (let i = 0; i < batch.length; i++) {
+          batch[i]!.embedding = embeddings[i];
+        }
+        embedded += embeddings.length;
+        onProgress?.({
+          current: start + batch.length,
+          total: allChunks.length,
+          phase: 'embedding',
+        });
       }
-      onProgress?.({ current: allChunks.length, total: allChunks.length, phase: 'embedding' });
-      aiLogger.embedding.complete(embeddings.length, allChunks.length, embeddings[0]?.length || 0);
+      aiLogger.embedding.complete(embedded, allChunks.length, allChunks[0]!.embedding?.length || 0);
     } catch (e) {
       aiLogger.embedding.error('batch', (e as Error).message);
       throw e;
     }
 
     onProgress?.({ current: 0, total: 2, phase: 'indexing' });
+    checkBookIndexAbort(signal);
     aiLogger.store.saveChunks(bookHash, allChunks.length);
     await aiStore.saveChunks(allChunks);
+    checkBookIndexAbort(signal);
 
     onProgress?.({ current: 1, total: 2, phase: 'indexing' });
     aiLogger.store.saveBM25(bookHash);
     await aiStore.saveBM25Index(bookHash, allChunks);
+    checkBookIndexAbort(signal);
 
     const meta: BookIndexMeta = {
       bookHash,
@@ -184,12 +211,8 @@ export async function indexBook(
     await aiStore.saveMeta(meta);
 
     onProgress?.({ current: 2, total: 2, phase: 'indexing' });
-    state.status = 'complete';
-    state.progress = 100;
     aiLogger.rag.indexComplete(bookHash, allChunks.length, Date.now() - startTime);
   } catch (error) {
-    state.status = 'error';
-    state.error = (error as Error).message;
     aiLogger.rag.indexError(bookHash, (error as Error).message);
     throw error;
   }
@@ -208,14 +231,14 @@ export async function hybridSearch(
 
   try {
     // use AI SDK embed with provider's embedding model
-    const { embedding } = await withRetryAndTimeout(
-      () =>
+    const { embedding } = await withEmbeddingRetry(
+      (abortSignal) =>
         embed({
           model: provider.getEmbeddingModel(),
           value: query,
+          abortSignal,
         }),
       AI_TIMEOUTS.EMBEDDING_SINGLE,
-      AI_RETRY_CONFIGS.EMBEDDING,
     );
     queryEmbedding = embedding;
   } catch {
@@ -230,15 +253,4 @@ export async function hybridSearch(
 export async function clearBookIndex(bookHash: string): Promise<void> {
   aiLogger.store.clear(bookHash);
   await aiStore.clearBook(bookHash);
-  indexingStates.delete(bookHash);
-}
-
-// internal type for indexing state tracking
-interface IndexingState {
-  bookHash: string;
-  status: 'idle' | 'indexing' | 'complete' | 'error';
-  progress: number;
-  chunksProcessed: number;
-  totalChunks: number;
-  error?: string;
 }
