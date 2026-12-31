@@ -134,6 +134,7 @@ import { isTauriAppPlatform } from '@/services/environment';
 import { TransformContext } from '@/services/transformers/types';
 import { applyVerticalQuotationMarks } from '@/services/transformers/punctuation';
 import { readerTransformers, transformContent } from '@/services/transformService';
+import { maybeTranscodeArithmeticJpeg } from '@/services/acj';
 import { createPageCache } from '@/services/pageCache';
 import { createResourceCache } from '@/services/resourceCache';
 import {
@@ -1280,6 +1281,28 @@ const FoliateViewer: React.FC<{
       const handleTransformData = getDocTransformHandler({ width, height });
       book.transformTarget?.addEventListener('load', handleTransformLoad);
       book.transformTarget?.addEventListener('data', handleTransformData);
+      // Arithmetic-coded JPEGs (SOF9/10) are valid JPEG but no webview
+      // decodes them. Losslessly transcode to baseline Huffman here, before
+      // foliate turns the bytes into a blob: URL. Runs after
+      // handleTransformData, which passes image resources through untouched.
+      const handleAcjTransformData = (event: Event) => {
+        const { detail } = event as CustomEvent<{ data: unknown; type: string; name?: string }>;
+        if (detail.type !== 'image/jpeg') return;
+        const original = detail.data;
+        detail.data = Promise.resolve(original)
+          .then((data) =>
+            maybeTranscodeArithmeticJpeg(
+              data instanceof Blob ? data : new Blob([data as BlobPart], { type: 'image/jpeg' }),
+            ),
+          )
+          .catch((e) => {
+            console.error(
+              new Error(`ACJ transform failed for ${detail.name ?? '?'}`, { cause: e }),
+            );
+            return original;
+          });
+      };
+      book.transformTarget?.addEventListener('data', handleAcjTransformData);
       // Keep what handleTransformData prepares for the next open of the book (not for an
       // Audiobookshelf ebook, format ABS: the server can replace its file).
       const { book: bookRecord, fileStamp } = getBookData(bookKey) ?? {};
@@ -1306,6 +1329,7 @@ const FoliateViewer: React.FC<{
       removeTransformListeners = () => {
         book.transformTarget?.removeEventListener('load', handleTransformLoad);
         book.transformTarget?.removeEventListener('data', handleTransformData);
+        book.transformTarget?.removeEventListener('data', handleAcjTransformData);
         book.setResourceCache?.(null);
       };
       view.renderer.setStyles?.(getStyles(viewSettings, undefined, getLoadedFonts()));
